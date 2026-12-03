@@ -1,0 +1,511 @@
+diff --git a/mobile/mobile_android.go b/mobile/mobile_android.go
+index 812e1a8..2d8913d 100644
+--- a/mobile/mobile_android.go
++++ b/mobile/mobile_android.go
+@@ -1,16 +1,27 @@
+ package mobile
+ 
+ import (
++	"fmt"
++	"net"
++	"strings"
+ 	"sync"
+ 
++	"github.com/mythologyli/zju-connect/client"
+ 	"github.com/mythologyli/zju-connect/client/easyconnect"
+ 	"github.com/mythologyli/zju-connect/log"
+ 	"github.com/mythologyli/zju-connect/stack/tun"
+ 	"github.com/mythologyli/zju-connect/underlay"
++	"inet.af/netaddr"
+ )
+ 
+ var vpnClient *easyconnect.Client
+ var vpnUnderlay *underlay.Dialer
++var vpnIPResources []client.IPResource
++var vpnDomainResources client.DomainResources
++var vpnDNSList []string
++var vpnRoutes string
++var vpnDNSServers string
++var vpnResourceSummary string
+ var vpnClientMu sync.Mutex
+ var loginMu sync.Mutex
+ 
+@@ -39,6 +50,30 @@ func Logout() {
+ 		_ = vpnUnderlay.Close()
+ 		vpnUnderlay = nil
+ 	}
++	vpnIPResources = nil
++	vpnDomainResources = nil
++	vpnDNSList = nil
++	vpnRoutes = ""
++	vpnDNSServers = ""
++	vpnResourceSummary = ""
++}
++
++func GetRoutes() string {
++	vpnClientMu.Lock()
++	defer vpnClientMu.Unlock()
++	return vpnRoutes
++}
++
++func GetDNSServers() string {
++	vpnClientMu.Lock()
++	defer vpnClientMu.Unlock()
++	return vpnDNSServers
++}
++
++func GetResourceSummary() string {
++	vpnClientMu.Lock()
++	defer vpnClientMu.Unlock()
++	return vpnResourceSummary
+ }
+ 
+ func login(server string, username string, password string) string {
+@@ -55,6 +90,10 @@ func login(server string, username string, password string) string {
+ 			Username: username,
+ 			Password: password,
+ 		},
++		Resources: easyconnect.ResourceOptions{
++			Fetch:          true,
++			IncludeDomains: true,
++		},
+ 		UnderlayDialer: newUnderlay,
+ 	})
+ 
+@@ -66,6 +105,12 @@ func login(server string, username string, password string) string {
+ 	oldUnderlay := vpnUnderlay
+ 	vpnClient = nil
+ 	vpnUnderlay = nil
++	vpnIPResources = nil
++	vpnDomainResources = nil
++	vpnDNSList = nil
++	vpnRoutes = ""
++	vpnDNSServers = ""
++	vpnResourceSummary = ""
+ 	vpnClientMu.Unlock()
+ 	if old != nil {
+ 		old.Close()
+@@ -90,27 +135,137 @@ func login(server string, username string, password string) string {
+ 		return ""
+ 	}
+ 
++	ipResources, _ := newClient.IPResources()
++	ipSet, _ := newClient.IPSet()
++	domainResources, _ := newClient.DomainResources()
++	dnsResource, _ := newClient.DNSResource()
++	rawDNSServers, _ := newClient.DNSServers()
++
++	ipSetBuilder := netaddr.IPSetBuilder{}
++	if ipSet != nil {
++		ipSetBuilder.AddSet(ipSet)
++	}
++
++	mergedIPResources := append([]client.IPResource(nil), ipResources...)
++	for host, ips := range dnsResource {
++		rules := matchDomainRules(domainResources, host)
++		if len(rules) == 0 {
++			continue
++		}
++		for _, resolvedIP := range ips {
++			ip4 := resolvedIP.To4()
++			if ip4 == nil || !ip4.IsGlobalUnicast() {
++				continue
++			}
++			if addr, ok := netaddr.FromStdIP(ip4); ok {
++				ipSetBuilder.Add(addr)
++			}
++			for _, rule := range rules {
++				mergedIPResources = append(mergedIPResources, client.IPResource{
++					IPMin:           ip4,
++					IPMax:           ip4,
++					PortMin:         rule.PortMin,
++					PortMax:         rule.PortMax,
++					Protocol:        rule.Protocol,
++					AppID:           rule.AppID,
++					NodeGroupID:     rule.NodeGroupID,
++					EnableTCPPrefL3: rule.EnableTCPPrefL3,
++				})
++			}
++		}
++	}
++
++	validDNS := make([]string, 0, len(rawDNSServers))
++	seenDNS := make(map[string]struct{}, len(rawDNSServers))
++	for _, item := range rawDNSServers {
++		ip4 := net.ParseIP(strings.TrimSpace(item)).To4()
++		if ip4 == nil || ip4.IsUnspecified() {
++			continue
++		}
++		ipStr := ip4.String()
++		if _, exists := seenDNS[ipStr]; !exists {
++			seenDNS[ipStr] = struct{}{}
++			validDNS = append(validDNS, ipStr)
++		}
++		if addr, ok := netaddr.FromStdIP(ip4); ok {
++			ipSetBuilder.Add(addr)
++		}
++	}
++
++	mergedIPSet, _ := ipSetBuilder.IPSet()
++	var routeCIDRs []string
++	if mergedIPSet != nil {
++		for _, prefix := range mergedIPSet.Prefixes() {
++			if prefix.IP().Is4() {
++				routeCIDRs = append(routeCIDRs, prefix.String())
++			}
++		}
++	}
++
++	summary := fmt.Sprintf(
++		"Resources: %d IP rules, %d CIDR routes, %d domain rules, DNS: %v",
++		len(mergedIPResources),
++		len(routeCIDRs),
++		len(domainResources),
++		validDNS,
++	)
++	log.Printf("%s", summary)
++
+ 	vpnClientMu.Lock()
+ 	vpnClient = newClient
+ 	vpnUnderlay = newUnderlay
++	vpnIPResources = mergedIPResources
++	vpnDomainResources = domainResources
++	vpnDNSList = validDNS
++	vpnRoutes = strings.Join(routeCIDRs, ",")
++	vpnDNSServers = strings.Join(validDNS, ",")
++	vpnResourceSummary = summary
+ 	vpnClientMu.Unlock()
+ 
+ 	return clientIP.String()
+ }
+ 
++func matchDomainRules(domainResources client.DomainResources, host string) []client.DomainResource {
++	normalizedHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
++	if normalizedHost == "" || len(domainResources) == 0 {
++		return nil
++	}
++	var matched []client.DomainResource
++	for pattern, rules := range domainResources {
++		normalizedPattern := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pattern)), ".")
++		if normalizedPattern == "" {
++			continue
++		}
++		if strings.HasPrefix(normalizedPattern, "*.") {
++			suffix := normalizedPattern[1:]
++			bare := normalizedPattern[2:]
++			if normalizedHost == bare || strings.HasSuffix(normalizedHost, suffix) {
++				matched = append(matched, rules...)
++			}
++		} else if normalizedHost == normalizedPattern || strings.HasSuffix(normalizedHost, "."+normalizedPattern) {
++			matched = append(matched, rules...)
++		}
++	}
++	return matched
++}
++
+ func StartStack(fd int) {
+ 	vpnClientMu.Lock()
+-	client := vpnClient
++	vpnCli := vpnClient
++	ipResources := append([]client.IPResource(nil), vpnIPResources...)
++	domainResources := vpnDomainResources
++	dnsList := append([]string(nil), vpnDNSList...)
+ 	vpnClientMu.Unlock()
+-	if client == nil {
++	if vpnCli == nil {
+ 		return
+ 	}
+ 
+-	vpnTUNStack, err := tun.NewStack(client, false, false, nil)
++	vpnTUNStack, err := tun.NewStack(vpnCli, false, false, ipResources)
+ 	if err != nil {
+ 		return
+ 	}
+ 
++	vpnTUNStack.SetupACL(ipResources, domainResources, dnsList)
+ 	vpnTUNStack.SetupTun(fd)
+ 	vpnTUNStack.Run()
+ }
+diff --git a/stack/tun/stack_android.go b/stack/tun/stack_android.go
+index 48ceb53..630763d 100644
+--- a/stack/tun/stack_android.go
++++ b/stack/tun/stack_android.go
+@@ -1,14 +1,18 @@
+ package tun
+ 
+ import (
++	"encoding/binary"
+ 	"io"
+ 	"net"
+ 	"os"
++	"strings"
+ 	"sync"
+ 	"syscall"
+ 
++	"github.com/miekg/dns"
+ 	"github.com/mythologyli/zju-connect/client"
+ 	"github.com/mythologyli/zju-connect/internal/ippool"
++	"github.com/mythologyli/zju-connect/internal/ipresource"
+ 	"github.com/mythologyli/zju-connect/internal/zcdns"
+ 	"github.com/mythologyli/zju-connect/log"
+ 	"golang.org/x/net/ipv4"
+@@ -16,18 +20,49 @@ import (
+ 
+ const MTU uint32 = 1400
+ const maxInboundPacketSize = 1500
++const tunReadBufferSize = 4096
+ 
+ type Stack struct {
+ 	endpoint *Endpoint
+ 	l3Conn   io.ReadWriteCloser
++
++	resourceIndex   *ipresource.Index
++	hasACL          bool
++	domainResources client.DomainResources
++	serverDNS       map[[4]byte]struct{}
++
++	dynamicDomainMu  sync.RWMutex
++	dynamicDomainIPs map[[4]byte][]client.DomainResource
++}
++
++func (s *Stack) SetupACL(ipResources []client.IPResource, domainResources client.DomainResources, dnsServers []string) {
++	if len(ipResources) > 0 {
++		s.resourceIndex = ipresource.New(ipResources)
++	} else {
++		s.resourceIndex = nil
++	}
++	s.domainResources = domainResources
++	s.serverDNS = make(map[[4]byte]struct{})
++	for _, dnsServer := range dnsServers {
++		ip := net.ParseIP(strings.TrimSpace(dnsServer)).To4()
++		if ip != nil && !ip.IsUnspecified() {
++			var key [4]byte
++			copy(key[:], ip)
++			s.serverDNS[key] = struct{}{}
++		}
++	}
++	s.hasACL = len(ipResources) > 0 || len(domainResources) > 0 || len(s.serverDNS) > 0
+ }
+ 
+ func (s *Stack) Run() {
+ 	var connErr error
+ 	s.l3Conn, connErr = s.endpoint.client.NewL3Conn()
+ 	if connErr != nil {
++		log.Printf("Error occurred while creating L3Conn: %v", connErr)
+ 		return
+ 	}
++	defer s.l3Conn.Close()
++
+ 	// Read from VPN server and send to TUN stack
+ 	go func() {
+ 		buf := make([]byte, maxInboundPacketSize)
+@@ -40,6 +75,8 @@ func (s *Stack) Run() {
+ 			log.DebugPrintf("Recv: read %d bytes", n)
+ 			log.DebugDumpHex(buf[:n])
+ 
++			s.learnDomainIPsFromDNSResponse(buf[:n])
++
+ 			err = s.endpoint.Write(buf[:n])
+ 			if err != nil {
+ 				log.Printf("Error occurred while writing to TUN stack: %v", err)
+@@ -49,7 +86,7 @@ func (s *Stack) Run() {
+ 	}()
+ 
+ 	// Read from TUN stack and send to VPN server
+-	buf := make([]byte, MTU)
++	buf := make([]byte, tunReadBufferSize)
+ 	for {
+ 		n, err := s.endpoint.Read(buf)
+ 		if err != nil {
+@@ -57,26 +94,156 @@ func (s *Stack) Run() {
+ 			return
+ 		}
+ 
++		if n < 20 || (buf[0]>>4) != 4 {
++			continue
++		}
++
+ 		header, err := ipv4.ParseHeader(buf[:n])
+ 		if err != nil {
+ 			continue
+ 		}
++		if header.Len < 20 || header.Len > n || header.TotalLen < header.Len || header.TotalLen > n || header.TotalLen > int(MTU) {
++			continue
++		}
++
++		packet := buf[:header.TotalLen]
++		if !header.Src.Equal(s.endpoint.ip) {
++			continue
++		}
++		if !header.Dst.IsGlobalUnicast() || header.Dst.Equal(s.endpoint.ip) {
++			continue
++		}
+ 
+-		// Filter out non-TCP/UDP packets otherwise error may occur
+-		if header.Protocol != syscall.IPPROTO_TCP && header.Protocol != syscall.IPPROTO_UDP {
++		var protocol string
++		switch header.Protocol {
++		case syscall.IPPROTO_TCP:
++			protocol = "tcp"
++		case syscall.IPPROTO_UDP:
++			protocol = "udp"
++		default:
++			// Filter out non-TCP/UDP packets otherwise error may occur
+ 			continue
+ 		}
+ 
+-		n, err = s.l3Conn.Write(buf[:n])
++		if len(packet)-header.Len < 4 {
++			continue
++		}
++		dstPort := int(binary.BigEndian.Uint16(packet[header.Len+2 : header.Len+4]))
++
++		if !s.allowOutboundPacket(header.Dst, protocol, dstPort) {
++			log.DebugPrintf("ACL: dropped %s:%d/%s", header.Dst, dstPort, protocol)
++			continue
++		}
++
++		n, err = s.l3Conn.Write(packet)
+ 		if err != nil {
+ 			log.Printf("Error occurred while writing to VPN server: %v", err)
+ 			return
+ 		}
+ 		log.DebugPrintf("Send: wrote %d bytes", n)
+-		log.DebugDumpHex(buf[:n])
++		log.DebugDumpHex(packet[:n])
+ 	}
+ }
+ 
++func (s *Stack) allowOutboundPacket(dst net.IP, protocol string, dstPort int) bool {
++	if !s.hasACL {
++		return true
++	}
++
++	dst4 := dst.To4()
++	if dst4 == nil {
++		return false
++	}
++	var dstKey [4]byte
++	copy(dstKey[:], dst4)
++
++	if dstPort == 53 {
++		if _, ok := s.serverDNS[dstKey]; ok {
++			return true
++		}
++	}
++
++	if s.resourceIndex != nil {
++		if _, ok := s.resourceIndex.Match(dst4, protocol, dstPort); ok {
++			return true
++		}
++	}
++
++	s.dynamicDomainMu.RLock()
++	rules, hasDynamic := s.dynamicDomainIPs[dstKey]
++	s.dynamicDomainMu.RUnlock()
++	if hasDynamic {
++		if _, ok := client.MatchDomainResource(rules, protocol, dstPort); ok {
++			return true
++		}
++	}
++
++	return false
++}
++
++func (s *Stack) learnDomainIPsFromDNSResponse(packet []byte) {
++	if len(s.domainResources) == 0 || len(packet) < 28 || (packet[0]>>4) != 4 {
++		return
++	}
++	header, err := ipv4.ParseHeader(packet)
++	if err != nil || header.Protocol != syscall.IPPROTO_UDP || header.Len < 20 || header.Len+8 > len(packet) {
++		return
++	}
++	srcPort := int(binary.BigEndian.Uint16(packet[header.Len : header.Len+2]))
++	if srcPort != 53 {
++		return
++	}
++
++	msg := new(dns.Msg)
++	if err := msg.Unpack(packet[header.Len+8:]); err != nil || !msg.Response || len(msg.Question) == 0 {
++		return
++	}
++	qname := strings.TrimSuffix(strings.ToLower(msg.Question[0].Name), ".")
++	rules := s.matchDomainRules(qname)
++	if len(rules) == 0 {
++		return
++	}
++
++	for _, rr := range msg.Answer {
++		a, ok := rr.(*dns.A)
++		if !ok || a.A == nil {
++			continue
++		}
++		ip4 := a.A.To4()
++		if ip4 == nil {
++			continue
++		}
++		var key [4]byte
++		copy(key[:], ip4)
++		s.dynamicDomainMu.Lock()
++		s.dynamicDomainIPs[key] = rules
++		s.dynamicDomainMu.Unlock()
++	}
++}
++
++func (s *Stack) matchDomainRules(host string) []client.DomainResource {
++	if host == "" || len(s.domainResources) == 0 {
++		return nil
++	}
++	var matched []client.DomainResource
++	for pattern, rules := range s.domainResources {
++		normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pattern)), ".")
++		if normalized == "" {
++			continue
++		}
++		if strings.HasPrefix(normalized, "*.") {
++			suffix := normalized[1:]
++			bare := normalized[2:]
++			if host == bare || strings.HasSuffix(host, suffix) {
++				matched = append(matched, rules...)
++			}
++		} else if host == normalized || strings.HasSuffix(host, "."+normalized) {
++			matched = append(matched, rules...)
++		}
++	}
++	return matched
++}
++
+ type Endpoint struct {
+ 	client client.Client
+ 
+@@ -108,19 +275,26 @@ func (s *Stack) SetupResolve(zcdns.LocalServer) {}
+ 
+ func (s *Stack) SetupIPPool(*ippool.IPPool[[]client.DomainResource]) {}
+ 
+-func NewStack(client client.Client, _ bool, _ bool, _ []client.IPResource) (*Stack, error) {
+-	s := &Stack{}
++func NewStack(c client.Client, _ bool, _ bool, ipResources []client.IPResource) (*Stack, error) {
++	s := &Stack{
++		dynamicDomainIPs: make(map[[4]byte][]client.DomainResource),
++	}
+ 
+ 	s.endpoint = &Endpoint{
+-		client: client,
++		client: c,
+ 	}
+ 
+ 	var err error
+-	s.endpoint.ip, err = client.IP()
++	s.endpoint.ip, err = c.IP()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
++	if len(ipResources) > 0 {
++		s.resourceIndex = ipresource.New(ipResources)
++		s.hasACL = true
++	}
++
+ 	// We need this dialer to bind to device otherwise packets will not be sent via TUN
+ 	s.endpoint.tcpDialer = &net.Dialer{
+ 		LocalAddr: &net.TCPAddr{

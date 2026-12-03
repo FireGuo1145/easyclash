@@ -163,11 +163,19 @@ class EasyVpnService : VpnService() {
                 }
 
                 VpnStateHolder.addLog("认证成功，分配虚拟 IP: $clientIp")
+                val serverRoutes = Mobile.getRoutes().orEmpty().trim()
+                val serverDns = Mobile.getDNSServers().orEmpty().trim()
+                val resourceSummary = Mobile.getResourceSummary().orEmpty().trim()
+                if (resourceSummary.isNotEmpty()) {
+                    VpnStateHolder.addLog(resourceSummary)
+                }
 
                 val pfd = establishTunInterface(
                     profileName = profileName,
                     clientIp = clientIp.trim(),
-                    dnsServers = dnsServers,
+                    serverRoutes = serverRoutes,
+                    serverDns = serverDns,
+                    customDnsServers = dnsServers,
                 )
                 if (pfd == null) {
                     try {
@@ -215,10 +223,10 @@ class EasyVpnService : VpnService() {
                             VpnStateHolder.addLog("VPN 隧道已意外停止")
                             cleanupNativeSession()
                             VpnStateHolder.updateState(
-                                newState = VpnState.DISCONNECTED,
+                                newState = VpnState.ERROR,
                                 clientIp = "",
                                 connectedAtMs = 0L,
-                                errorMessage = "VPN 连接已断开",
+                                errorMessage = "VPN 隧道已意外停止，请查看日志",
                             )
                             stopForegroundCompat()
                             stopSelf()
@@ -250,22 +258,47 @@ class EasyVpnService : VpnService() {
     private fun establishTunInterface(
         profileName: String,
         clientIp: String,
-        dnsServers: String,
+        serverRoutes: String,
+        serverDns: String,
+        customDnsServers: String,
     ): ParcelFileDescriptor? {
         val builder = Builder()
             .setSession(profileName)
             .setMtu(TUN_MTU)
             .addAddress(clientIp, 32)
-            .addRoute("0.0.0.0", 0)
 
-        val parsedDns = parseDnsServers(dnsServers)
-        for (dns in parsedDns) {
+        val cidrRoutes = parseCidrRoutes(serverRoutes)
+        if (cidrRoutes.isNotEmpty()) {
+            for ((network, prefix) in cidrRoutes) {
+                try {
+                    builder.addRoute(network, prefix)
+                } catch (t: Throwable) {
+                    VpnStateHolder.addLog("忽略无效路由 $network/$prefix: ${t.message}")
+                }
+            }
+            VpnStateHolder.addLog("已加载服务端分流路由 (${cidrRoutes.size} 条)")
+        } else {
+            builder.addRoute("0.0.0.0", 0)
+            VpnStateHolder.addLog("服务端未下发分流路由，使用全局路由 0.0.0.0/0")
+        }
+
+        val activeDns = buildList {
+            for (dns in parseDnsServers(serverDns)) {
+                if (!contains(dns)) add(dns)
+            }
+            for (dns in parseDnsServers(customDnsServers)) {
+                if (!contains(dns)) add(dns)
+            }
+        }.ifEmpty { listOf("223.5.5.5", "114.114.114.114") }
+
+        for (dns in activeDns) {
             try {
                 builder.addDnsServer(dns)
             } catch (t: Throwable) {
                 VpnStateHolder.addLog("忽略无效 DNS $dns: ${t.message}")
             }
         }
+        VpnStateHolder.addLog("TUN DNS: ${activeDns.joinToString(", ")}")
 
         // Prevent zju-connect's underlay sockets from routing back into the VPN TUN.
         try {
@@ -281,17 +314,29 @@ class EasyVpnService : VpnService() {
         return builder.establish()
     }
 
+    private fun parseCidrRoutes(raw: String): List<Pair<String, Int>> {
+        if (raw.isBlank()) return emptyList()
+        val routes = mutableListOf<Pair<String, Int>>()
+        for (item in raw.split(',')) {
+            val trimmed = item.trim()
+            if (trimmed.isEmpty()) continue
+            val slash = trimmed.indexOf('/')
+            val ip = if (slash >= 0) trimmed.substring(0, slash).trim() else trimmed
+            val prefix = if (slash >= 0) trimmed.substring(slash + 1).trim().toIntOrNull() else 32
+            if (prefix == null || prefix < 0 || prefix > 32) continue
+            if (Patterns.IP_ADDRESS.matcher(ip).matches() && !ip.contains(':')) {
+                routes.add(ip to prefix)
+            }
+        }
+        return routes
+    }
+
     private fun parseDnsServers(raw: String): List<String> {
-        val candidates = raw
+        return raw
             .split(',', ';', ' ', '\n', '\t')
             .map { it.trim() }
             .filter { it.isNotEmpty() && Patterns.IP_ADDRESS.matcher(it).matches() && !it.contains(':') }
             .distinct()
-        return if (candidates.isNotEmpty()) {
-            candidates
-        } else {
-            listOf("223.5.5.5", "114.114.114.114")
-        }
     }
 
     private fun stopVpn(reason: String, isError: Boolean) {
