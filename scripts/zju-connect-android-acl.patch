@@ -1,21 +1,27 @@
 diff --git a/mobile/mobile_android.go b/mobile/mobile_android.go
-index 812e1a8..2d8913d 100644
+index 812e1a8..3061896 100644
 --- a/mobile/mobile_android.go
 +++ b/mobile/mobile_android.go
-@@ -1,16 +1,27 @@
+@@ -1,16 +1,39 @@
  package mobile
  
  import (
 +	"fmt"
 +	"net"
++	"sort"
 +	"strings"
  	"sync"
  
 +	"github.com/mythologyli/zju-connect/client"
  	"github.com/mythologyli/zju-connect/client/easyconnect"
++	"github.com/mythologyli/zju-connect/dial"
  	"github.com/mythologyli/zju-connect/log"
++	"github.com/mythologyli/zju-connect/resolve"
++	"github.com/mythologyli/zju-connect/stack"
++	"github.com/mythologyli/zju-connect/stack/gvisor"
  	"github.com/mythologyli/zju-connect/stack/tun"
  	"github.com/mythologyli/zju-connect/underlay"
++	"github.com/things-go/go-socks5"
 +	"inet.af/netaddr"
  )
  
@@ -23,29 +29,68 @@ index 812e1a8..2d8913d 100644
  var vpnUnderlay *underlay.Dialer
 +var vpnIPResources []client.IPResource
 +var vpnDomainResources client.DomainResources
++var vpnDNSResource map[string][]net.IP
 +var vpnDNSList []string
 +var vpnRoutes string
++var vpnDomainPatterns string
 +var vpnDNSServers string
 +var vpnResourceSummary string
++
++var vpnSocksListener net.Listener
++var vpnResolver *resolve.Resolver
++
  var vpnClientMu sync.Mutex
  var loginMu sync.Mutex
  
-@@ -39,6 +50,30 @@ func Logout() {
+@@ -28,9 +51,13 @@ func DebugLogin(server string, username string, password string) string {
+ }
+ 
+ func Logout() {
++	StopTun2Socks()
++
+ 	vpnClientMu.Lock()
+ 	defer vpnClientMu.Unlock()
+ 
++	closeProxyLocked()
++
+ 	if vpnClient != nil {
+ 		vpnClient.Close()
+ 		vpnClient = nil
+@@ -39,6 +66,49 @@ func Logout() {
  		_ = vpnUnderlay.Close()
  		vpnUnderlay = nil
  	}
 +	vpnIPResources = nil
 +	vpnDomainResources = nil
++	vpnDNSResource = nil
 +	vpnDNSList = nil
 +	vpnRoutes = ""
++	vpnDomainPatterns = ""
 +	vpnDNSServers = ""
 +	vpnResourceSummary = ""
++}
++
++func closeProxyLocked() {
++	if vpnSocksListener != nil {
++		_ = vpnSocksListener.Close()
++		vpnSocksListener = nil
++	}
++	if vpnResolver != nil {
++		vpnResolver.Close()
++		vpnResolver = nil
++	}
 +}
 +
 +func GetRoutes() string {
 +	vpnClientMu.Lock()
 +	defer vpnClientMu.Unlock()
 +	return vpnRoutes
++}
++
++func GetDomainResources() string {
++	vpnClientMu.Lock()
++	defer vpnClientMu.Unlock()
++	return vpnDomainPatterns
 +}
 +
 +func GetDNSServers() string {
@@ -61,7 +106,7 @@ index 812e1a8..2d8913d 100644
  }
  
  func login(server string, username string, password string) string {
-@@ -55,6 +90,10 @@ func login(server string, username string, password string) string {
+@@ -55,6 +125,10 @@ func login(server string, username string, password string) string {
  			Username: username,
  			Password: password,
  		},
@@ -72,20 +117,27 @@ index 812e1a8..2d8913d 100644
  		UnderlayDialer: newUnderlay,
  	})
  
-@@ -66,6 +105,12 @@ func login(server string, username string, password string) string {
+@@ -62,10 +136,19 @@ func login(server string, username string, password string) string {
+ 	// concurrent StartStack calls see nil and return early rather than
+ 	// operating on an uninitialized client.
+ 	vpnClientMu.Lock()
++	closeProxyLocked()
+ 	old := vpnClient
  	oldUnderlay := vpnUnderlay
  	vpnClient = nil
  	vpnUnderlay = nil
 +	vpnIPResources = nil
 +	vpnDomainResources = nil
++	vpnDNSResource = nil
 +	vpnDNSList = nil
 +	vpnRoutes = ""
++	vpnDomainPatterns = ""
 +	vpnDNSServers = ""
 +	vpnResourceSummary = ""
  	vpnClientMu.Unlock()
  	if old != nil {
  		old.Close()
-@@ -90,27 +135,137 @@ func login(server string, username string, password string) string {
+@@ -90,27 +173,229 @@ func login(server string, username string, password string) string {
  		return ""
  	}
  
@@ -156,6 +208,15 @@ index 812e1a8..2d8913d 100644
 +		}
 +	}
 +
++	domainList := make([]string, 0, len(domainResources))
++	for pattern := range domainResources {
++		cleaned := strings.TrimSpace(pattern)
++		if cleaned != "" {
++			domainList = append(domainList, cleaned)
++		}
++	}
++	sort.Strings(domainList)
++
 +	summary := fmt.Sprintf(
 +		"Resources: %d IP rules, %d CIDR routes, %d domain rules, DNS: %v",
 +		len(mergedIPResources),
@@ -170,8 +231,10 @@ index 812e1a8..2d8913d 100644
  	vpnUnderlay = newUnderlay
 +	vpnIPResources = mergedIPResources
 +	vpnDomainResources = domainResources
++	vpnDNSResource = dnsResource
 +	vpnDNSList = validDNS
 +	vpnRoutes = strings.Join(routeCIDRs, ",")
++	vpnDomainPatterns = strings.Join(domainList, ",")
 +	vpnDNSServers = strings.Join(validDNS, ",")
 +	vpnResourceSummary = summary
  	vpnClientMu.Unlock()
@@ -226,6 +289,378 @@ index 812e1a8..2d8913d 100644
  	vpnTUNStack.SetupTun(fd)
  	vpnTUNStack.Run()
  }
++
++// StartProxy starts a local SOCKS5 proxy backed by the active EasyConnect
++// gvisor stack and resource-aware dialer so Mihomo can route campus/internal
++// traffic through EasyConnect. Returns empty string on success.
++func StartProxy(socksBind string) string {
++	vpnClientMu.Lock()
++	vpnCli := vpnClient
++	ipResources := append([]client.IPResource(nil), vpnIPResources...)
++	domainResources := vpnDomainResources
++	dnsResource := vpnDNSResource
++	dnsList := append([]string(nil), vpnDNSList...)
++	closeProxyLocked()
++	vpnClientMu.Unlock()
++
++	if vpnCli == nil {
++		return "EasyConnect client not logged in"
++	}
++
++	var vpnStack stack.Stack
++	var err error
++	if vpnCli.CanUseTCPTunnel() {
++		return "TCP-only EasyConnect gateway not supported in proxy mode"
++	}
++	vpnStack, err = gvisor.NewStack(vpnCli)
++	if err != nil {
++		return fmt.Sprintf("gvisor stack error: %v", err)
++	}
++
++	useRemoteDNS := len(dnsList) > 0
++	remoteDNS := "114.114.114.114"
++	if useRemoteDNS {
++		remoteDNS = dnsList[0]
++	}
++	secondaryDNS := "114.114.114.114"
++	if len(dnsList) > 1 {
++		secondaryDNS = dnsList[1]
++	}
++
++	resolver := resolve.NewResolver(
++		vpnStack,
++		remoteDNS,
++		secondaryDNS,
++		3600,
++		domainResources,
++		dnsResource,
++		useRemoteDNS,
++	)
++	vpnStack.SetupIPPool(resolver.IPPool)
++
++	go vpnStack.Run()
++
++	vpnDialer := dial.NewDialer(vpnStack, resolver, ipResources, false, "")
++
++	socksServer := socks5.NewServer(
++		socks5.WithAuthMethods([]socks5.Authenticator{socks5.NoAuthAuthenticator{}}),
++		socks5.WithResolver(resolver),
++		socks5.WithDial(vpnDialer.DialIPPort),
++		socks5.WithLogger(socks5.NewLogger(log.NewLogger("[EC-SOCKS5] "))),
++	)
++
++	listener, err := net.Listen("tcp", socksBind)
++	if err != nil {
++		resolver.Close()
++		return fmt.Sprintf("SOCKS5 listen error: %v", err)
++	}
++
++	vpnClientMu.Lock()
++	vpnSocksListener = listener
++	vpnResolver = resolver
++	vpnClientMu.Unlock()
++
++	log.Printf("EasyConnect SOCKS5 proxy listening on %s", socksBind)
++
++	go func() {
++		if err := socksServer.Serve(listener); err != nil {
++			log.Printf("EasyConnect SOCKS5 server stopped: %v", err)
++		}
++	}()
++
++	return ""
++}
+diff --git a/mobile/tun2socks_android.go b/mobile/tun2socks_android.go
+new file mode 100644
+index 0000000..a8293ad
+--- /dev/null
++++ b/mobile/tun2socks_android.go
+@@ -0,0 +1,285 @@
++package mobile
++
++import (
++	"context"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/mythologyli/zju-connect/log"
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
++	"gvisor.dev/gvisor/pkg/waiter"
++)
++
++const (
++	tun2socksNICID tcpip.NICID = 1
++	tun2socksMTU   uint32      = 1400
++)
++
++var (
++	tun2socksMu     sync.Mutex
++	tun2socksCancel context.CancelFunc
++)
++
++func StopTun2Socks() {
++	tun2socksMu.Lock()
++	cancel := tun2socksCancel
++	tun2socksCancel = nil
++	tun2socksMu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
++}
++
++// StartTun2Socks bridges an Android VpnService TUN file descriptor to a local
++// SOCKS5 proxy (for TCP) and a local UDP DNS server (for port 53 queries).
++func StartTun2Socks(fd int, socksAddr string, dnsAddr string) {
++	StopTun2Socks()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	tun2socksMu.Lock()
++	tun2socksCancel = cancel
++	tun2socksMu.Unlock()
++	defer func() {
++		cancel()
++		tun2socksMu.Lock()
++		tun2socksCancel = nil
++		tun2socksMu.Unlock()
++	}()
++
++	tunFile := os.NewFile(uintptr(fd), "tun")
++	if tunFile == nil {
++		log.Printf("Tun2Socks: invalid TUN fd %d", fd)
++		return
++	}
++	defer tunFile.Close()
++
++	ep := channel.New(256, tun2socksMTU, "")
++	defer ep.Close()
++
++	s := stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
++	})
++	defer s.Close()
++
++	if tcpipErr := s.CreateNIC(tun2socksNICID, ep); tcpipErr != nil {
++		log.Printf("Tun2Socks: CreateNIC failed: %v", tcpipErr)
++		return
++	}
++	if tcpipErr := s.SetPromiscuousMode(tun2socksNICID, true); tcpipErr != nil {
++		log.Printf("Tun2Socks: SetPromiscuousMode failed: %v", tcpipErr)
++		return
++	}
++	if tcpipErr := s.SetSpoofing(tun2socksNICID, true); tcpipErr != nil {
++		log.Printf("Tun2Socks: SetSpoofing failed: %v", tcpipErr)
++		return
++	}
++	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: tun2socksNICID})
++
++	tcpForwarder := tcp.NewForwarder(s, 0, 1024, func(r *tcp.ForwarderRequest) {
++		id := r.ID()
++		var wq waiter.Queue
++		epConn, tcpipErr := r.CreateEndpoint(&wq)
++		if tcpipErr != nil {
++			r.Complete(true)
++			return
++		}
++		r.Complete(false)
++		clientConn := gonet.NewTCPConn(&wq, epConn)
++		go handleSocksTCP(ctx, clientConn, socksAddr, id.LocalAddress, id.LocalPort)
++	})
++	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
++
++	udpForwarder := udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
++		id := r.ID()
++		if id.LocalPort != 53 || dnsAddr == "" {
++			return false
++		}
++		var wq waiter.Queue
++		epConn, tcpipErr := r.CreateEndpoint(&wq)
++		if tcpipErr != nil {
++			return true
++		}
++		clientConn := gonet.NewUDPConn(&wq, epConn)
++		go handleUDPDNS(ctx, clientConn, dnsAddr)
++		return true
++	})
++	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
++
++	// Outbound from gvisor stack -> TUN fd
++	go func() {
++		for {
++			pkt := ep.ReadContext(ctx)
++			if pkt == nil {
++				return
++			}
++			view := pkt.ToView()
++			pkt.DecRef()
++			if view == nil {
++				continue
++			}
++			_, err := tunFile.Write(view.AsSlice())
++			view.Release()
++			if err != nil {
++				return
++			}
++		}
++	}()
++
++	// Stop reader cleanly on context cancellation
++	go func() {
++		<-ctx.Done()
++		_ = tunFile.Close()
++	}()
++
++	log.Printf("Tun2Socks started (socks=%s, dns=%s)", socksAddr, dnsAddr)
++
++	// Inbound from TUN fd -> gvisor stack
++	readBuf := make([]byte, 4096)
++	for {
++		n, err := tunFile.Read(readBuf)
++		if err != nil {
++			if !errors.Is(err, os.ErrClosed) {
++				log.Printf("Tun2Socks read ended: %v", err)
++			}
++			return
++		}
++		if n < 20 || (readBuf[0]>>4) != 4 {
++			continue
++		}
++		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
++			Payload: buffer.MakeWithData(readBuf[:n]),
++		})
++		ep.InjectInbound(ipv4.ProtocolNumber, pkt)
++		pkt.DecRef()
++	}
++}
++
++func handleSocksTCP(ctx context.Context, clientConn net.Conn, socksAddr string, dstIP tcpip.Address, dstPort uint16) {
++	defer clientConn.Close()
++
++	dialer := &net.Dialer{Timeout: 10 * time.Second}
++	proxyConn, err := dialer.DialContext(ctx, "tcp", socksAddr)
++	if err != nil {
++		return
++	}
++	defer proxyConn.Close()
++
++	if err := socks5Handshake(proxyConn, dstIP.AsSlice(), dstPort); err != nil {
++		return
++	}
++
++	errCh := make(chan error, 2)
++	go func() {
++		_, err := io.Copy(proxyConn, clientConn)
++		errCh <- err
++	}()
++	go func() {
++		_, err := io.Copy(clientConn, proxyConn)
++		errCh <- err
++	}()
++
++	select {
++	case <-ctx.Done():
++	case <-errCh:
++	}
++}
++
++func socks5Handshake(conn net.Conn, dstIP []byte, dstPort uint16) error {
++	if len(dstIP) != 4 {
++		return errors.New("only IPv4 supported")
++	}
++	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
++	defer func() { _ = conn.SetDeadline(time.Time{}) }()
++
++	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
++		return err
++	}
++	var methodResp [2]byte
++	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
++		return err
++	}
++	if methodResp[0] != 0x05 || methodResp[1] != 0x00 {
++		return errors.New("socks5 auth rejected")
++	}
++
++	req := make([]byte, 10)
++	req[0] = 0x05
++	req[1] = 0x01 // CONNECT
++	req[2] = 0x00
++	req[3] = 0x01 // IPv4
++	copy(req[4:8], dstIP)
++	binary.BigEndian.PutUint16(req[8:10], dstPort)
++	if _, err := conn.Write(req); err != nil {
++		return err
++	}
++
++	var head [4]byte
++	if _, err := io.ReadFull(conn, head[:]); err != nil {
++		return err
++	}
++	if head[1] != 0x00 {
++		return errors.New("socks5 connect failed")
++	}
++	switch head[3] {
++	case 0x01:
++		var rest [6]byte
++		_, err := io.ReadFull(conn, rest[:])
++		return err
++	case 0x03:
++		var lenBuf [1]byte
++		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
++			return err
++		}
++		rest := make([]byte, int(lenBuf[0])+2)
++		_, err := io.ReadFull(conn, rest)
++		return err
++	case 0x04:
++		var rest [18]byte
++		_, err := io.ReadFull(conn, rest[:])
++		return err
++	default:
++		return errors.New("socks5 unknown atyp")
++	}
++}
++
++func handleUDPDNS(ctx context.Context, clientConn net.Conn, dnsAddr string) {
++	defer clientConn.Close()
++
++	dialer := &net.Dialer{Timeout: 5 * time.Second}
++	upstream, err := dialer.DialContext(ctx, "udp", dnsAddr)
++	if err != nil {
++		return
++	}
++	defer upstream.Close()
++
++	buf := make([]byte, 2048)
++	_ = clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	n, err := clientConn.Read(buf)
++	if err != nil || n == 0 {
++		return
++	}
++
++	_ = upstream.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err := upstream.Write(buf[:n]); err != nil {
++		return
++	}
++	respLen, err := upstream.Read(buf)
++	if err != nil || respLen == 0 {
++		return
++	}
++	_, _ = clientConn.Write(buf[:respLen])
++}
 diff --git a/stack/tun/stack_android.go b/stack/tun/stack_android.go
 index 48ceb53..630763d 100644
 --- a/stack/tun/stack_android.go

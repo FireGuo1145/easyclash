@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 
+import '../models/vpn_mode.dart';
 import '../models/vpn_profile.dart';
 import '../models/vpn_status.dart';
 
@@ -25,14 +26,25 @@ class VpnPlatformService {
         .map((dynamic event) => VpnStatus.fromMap(event as Map<dynamic, dynamic>));
   }
 
-  Future<void> connect(VpnProfile profile) async {
+  Future<void> connect({
+    required VpnMode mode,
+    VpnProfile? easyConnectProfile,
+    String clashConfig = '',
+    String profileName = '',
+    bool autoEasyConnectRules = true,
+  }) async {
     await _methodChannel.invokeMethod<bool>('connect', <String, dynamic>{
-      'server': profile.normalizedServer,
-      'username': profile.username.trim(),
-      'password': profile.password,
-      'profileName': profile.displayName,
-      'dnsServers': profile.dnsServers.trim(),
-      'debugMode': profile.debugMode,
+      'mode': mode.wireValue,
+      'server': easyConnectProfile?.normalizedServer ?? '',
+      'username': easyConnectProfile?.username.trim() ?? '',
+      'password': easyConnectProfile?.password ?? '',
+      'profileName': profileName.isNotEmpty
+          ? profileName
+          : (easyConnectProfile?.displayName ?? 'EasyClash'),
+      'dnsServers': easyConnectProfile?.dnsServers.trim() ?? '',
+      'debugMode': easyConnectProfile?.debugMode ?? false,
+      'clashConfig': clashConfig,
+      'autoEasyConnectRules': autoEasyConnectRules,
     });
   }
 
@@ -54,5 +66,17 @@ class VpnPlatformService {
 
   Future<void> refreshGoLogs() async {
     await _methodChannel.invokeMethod<bool>('refreshGoLogs');
+  }
+
+  Future<({String name, String content})?> pickClashConfigFile() async {
+    final result = await _methodChannel.invokeMethod<dynamic>('pickClashConfigFile');
+    if (result is Map) {
+      final name = (result['name'] as String?) ?? '';
+      final content = (result['content'] as String?) ?? '';
+      if (content.isNotEmpty) {
+        return (name: name, content: content);
+      }
+    }
+    return null;
   }
 }

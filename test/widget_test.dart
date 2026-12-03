@@ -38,7 +38,8 @@ void main() {
         .setMockMethodCallHandler(eventChannel, null);
   });
 
-  testWidgets('renders empty state and navigation tabs', (tester) async {
+  testWidgets('renders pipeline UI, type chooser sheet, and tabs',
+      (tester) async {
     final controller = VpnController();
     await controller.initialize();
 
@@ -46,14 +47,22 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('EasyClash'), findsOneWidget);
-    expect(find.text('尚未配置 EasyConnect 服务器'), findsOneWidget);
-    expect(find.text('连接'), findsOneWidget);
-    expect(find.text('配置'), findsOneWidget);
-    expect(find.text('日志'), findsOneWidget);
+    expect(find.text('当前分流链路（从上到下）'), findsOneWidget);
+    expect(find.text('尚未启用任何配置'), findsOneWidget);
 
     await tester.tap(find.text('配置'));
     await tester.pumpAndSettle();
-    expect(find.text('暂无服务器配置'), findsOneWidget);
+    expect(find.text('叠加分流说明与自定义规则'), findsOneWidget);
+    expect(find.text('暂无任何配置'), findsOneWidget);
+
+    await tester.tap(find.text('添加配置').last);
+    await tester.pumpAndSettle();
+    expect(find.text('选择要添加的配置种类'), findsOneWidget);
+    expect(find.text('Clash Meta 配置'), findsOneWidget);
+    expect(find.text('EasyConnect 服务器'), findsOneWidget);
+
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('日志'));
     await tester.pumpAndSettle();

@@ -13,6 +13,11 @@ import android.os.ParcelFileDescriptor
 import android.util.Patterns
 import androidx.core.app.NotificationCompat
 import mobile.Mobile
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 
 class EasyVpnService : VpnService() {
@@ -21,16 +26,28 @@ class EasyVpnService : VpnService() {
         const val ACTION_START = "com.easyclash.easyclash.START_VPN"
         const val ACTION_STOP = "com.easyclash.easyclash.STOP_VPN"
 
+        const val EXTRA_MODE = "mode"
         const val EXTRA_SERVER = "server"
         const val EXTRA_USERNAME = "username"
         const val EXTRA_PASSWORD = "password"
         const val EXTRA_PROFILE_NAME = "profileName"
         const val EXTRA_DNS_SERVERS = "dnsServers"
         const val EXTRA_DEBUG_MODE = "debugMode"
+        const val EXTRA_CLASH_CONFIG = "clashConfig"
+        const val EXTRA_AUTO_EASYCONNECT_RULES = "autoEasyConnectRules"
+
+        const val MODE_EASYCONNECT = "easyconnect"
+        const val MODE_CLASH = "clash"
+        const val MODE_DUAL = "dual"
+
+        const val AUTO_RULES_PLACEHOLDER = "#__AUTO_EASYCONNECT_RULES__"
 
         private const val CHANNEL_ID = "easyclash_vpn_channel"
         private const val NOTIFICATION_ID = 1001
         private const val TUN_MTU = 1400
+        private const val MIHOMO_SOCKS_ADDR = "127.0.0.1:7890"
+        private const val MIHOMO_DNS_ADDR = "127.0.0.1:1053"
+        private const val EASYCONNECT_SOCKS_ADDR = "127.0.0.1:1080"
     }
 
     @Volatile
@@ -41,6 +58,9 @@ class EasyVpnService : VpnService() {
 
     @Volatile
     private var stackThread: Thread? = null
+
+    @Volatile
+    private var mihomoProcess: Process? = null
 
     private val isStopping = AtomicBoolean(false)
 
@@ -57,17 +77,32 @@ class EasyVpnService : VpnService() {
             }
 
             ACTION_START -> {
+                val mode = intent.getStringExtra(EXTRA_MODE)?.trim()?.ifEmpty { MODE_EASYCONNECT }
+                    ?: MODE_EASYCONNECT
                 val server = intent.getStringExtra(EXTRA_SERVER)?.trim().orEmpty()
                 val username = intent.getStringExtra(EXTRA_USERNAME)?.trim().orEmpty()
                 val password = intent.getStringExtra(EXTRA_PASSWORD).orEmpty()
                 val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME)?.trim().orEmpty()
                 val dnsServers = intent.getStringExtra(EXTRA_DNS_SERVERS)?.trim().orEmpty()
                 val debugMode = intent.getBooleanExtra(EXTRA_DEBUG_MODE, false)
+                val clashConfig = intent.getStringExtra(EXTRA_CLASH_CONFIG).orEmpty()
+                val autoEasyConnectRules = intent.getBooleanExtra(EXTRA_AUTO_EASYCONNECT_RULES, true)
 
-                if (server.isEmpty() || username.isEmpty() || password.isEmpty()) {
+                val needsEasyConnect = mode == MODE_EASYCONNECT || mode == MODE_DUAL
+                val needsClash = mode == MODE_CLASH || mode == MODE_DUAL
+
+                if (needsEasyConnect && (server.isEmpty() || username.isEmpty() || password.isEmpty())) {
                     VpnStateHolder.updateState(
                         newState = VpnState.ERROR,
-                        errorMessage = "服务器地址、账号或密码不能为空",
+                        errorMessage = "EasyConnect 服务器地址、账号或密码不能为空",
+                    )
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (needsClash && clashConfig.isBlank()) {
+                    VpnStateHolder.updateState(
+                        newState = VpnState.ERROR,
+                        errorMessage = "Clash 配置文件不能为空",
                     )
                     stopSelf()
                     return START_NOT_STICKY
@@ -76,17 +111,20 @@ class EasyVpnService : VpnService() {
                 startForegroundCompat(
                     buildNotification(
                         title = "EasyClash 正在连接",
-                        content = server,
+                        content = profileName.ifEmpty { server.ifEmpty { "Clash Meta" } },
                     )
                 )
 
                 startVpn(
+                    mode = mode,
                     server = server,
                     username = username,
                     password = password,
-                    profileName = profileName.ifEmpty { server },
+                    profileName = profileName.ifEmpty { server.ifEmpty { "EasyClash" } },
                     dnsServers = dnsServers,
                     debugMode = debugMode,
+                    clashConfig = clashConfig,
+                    autoEasyConnectRules = autoEasyConnectRules,
                 )
                 return START_NOT_STICKY
             }
@@ -110,144 +148,68 @@ class EasyVpnService : VpnService() {
     }
 
     private fun startVpn(
+        mode: String,
         server: String,
         username: String,
         password: String,
         profileName: String,
         dnsServers: String,
         debugMode: Boolean,
+        clashConfig: String,
+        autoEasyConnectRules: Boolean,
     ) {
         cleanupNativeSession()
         isStopping.set(false)
 
+        val displayServer = when (mode) {
+            MODE_CLASH -> "Clash Meta"
+            MODE_DUAL -> "$server + Clash Meta"
+            else -> server
+        }
+
         VpnStateHolder.updateState(
             newState = VpnState.CONNECTING,
-            server = server,
+            server = displayServer,
             profileName = profileName,
             clientIp = "",
             connectedAtMs = 0L,
             errorMessage = "",
         )
-        VpnStateHolder.addLog("开始连接 EasyConnect: $server (账号: $username)")
 
         val thread = Thread({
             try {
-                val clientIp = if (debugMode) {
-                    VpnStateHolder.addLog("已启用调试日志模式")
-                    Mobile.debugLogin(server, username, password)
-                } else {
-                    Mobile.login(server, username, password)
-                }
-
-                if (isStopping.get()) {
-                    try {
-                        Mobile.logout()
-                    } catch (_: Throwable) {
-                    }
-                    return@Thread
-                }
-
-                if (clientIp.isNullOrBlank()) {
-                    VpnStateHolder.appendGoLogcat()
-                    val errMsg = "登录失败，请检查服务器地址/端口、账号密码或网络连接"
-                    VpnStateHolder.addLog(errMsg)
-                    VpnStateHolder.updateState(
-                        newState = VpnState.ERROR,
-                        clientIp = "",
-                        connectedAtMs = 0L,
-                        errorMessage = errMsg,
+                when (mode) {
+                    MODE_EASYCONNECT -> startEasyConnectOnly(
+                        server = server,
+                        username = username,
+                        password = password,
+                        profileName = profileName,
+                        dnsServers = dnsServers,
+                        debugMode = debugMode,
                     )
-                    stopForegroundCompat()
-                    stopSelf()
-                    return@Thread
-                }
 
-                VpnStateHolder.addLog("认证成功，分配虚拟 IP: $clientIp")
-                val serverRoutes = Mobile.getRoutes().orEmpty().trim()
-                val serverDns = Mobile.getDNSServers().orEmpty().trim()
-                val resourceSummary = Mobile.getResourceSummary().orEmpty().trim()
-                if (resourceSummary.isNotEmpty()) {
-                    VpnStateHolder.addLog(resourceSummary)
-                }
-
-                val pfd = establishTunInterface(
-                    profileName = profileName,
-                    clientIp = clientIp.trim(),
-                    serverRoutes = serverRoutes,
-                    serverDns = serverDns,
-                    customDnsServers = dnsServers,
-                )
-                if (pfd == null) {
-                    try {
-                        Mobile.logout()
-                    } catch (_: Throwable) {
-                    }
-                    val errMsg = "无法创建 VPN TUN 接口，请确认已授予 VPN 权限"
-                    VpnStateHolder.addLog(errMsg)
-                    VpnStateHolder.updateState(
-                        newState = VpnState.ERROR,
-                        clientIp = "",
-                        connectedAtMs = 0L,
-                        errorMessage = errMsg,
+                    MODE_CLASH -> startClashMode(
+                        profileName = profileName,
+                        clashConfig = clashConfig,
+                        clientIp = "198.18.0.1",
+                        modeLabel = "Clash Meta",
                     )
-                    stopForegroundCompat()
-                    stopSelf()
-                    return@Thread
+
+                    MODE_DUAL -> startDualMode(
+                        server = server,
+                        username = username,
+                        password = password,
+                        profileName = profileName,
+                        debugMode = debugMode,
+                        clashConfig = clashConfig,
+                        autoEasyConnectRules = autoEasyConnectRules,
+                    )
+
+                    else -> failStart("不支持的连接模式: $mode")
                 }
-
-                tunInterface = pfd
-                updateNotification(
-                    title = "EasyClash 已连接 ($profileName)",
-                    content = "虚拟 IP: $clientIp • $server",
-                )
-                VpnStateHolder.updateState(
-                    newState = VpnState.CONNECTED,
-                    clientIp = clientIp.trim(),
-                    connectedAtMs = System.currentTimeMillis(),
-                    errorMessage = "",
-                )
-                VpnStateHolder.addLog("VPN 隧道已启动 (MTU=$TUN_MTU)")
-                VpnStateHolder.appendGoLogcat()
-
-                val tunFd = pfd.fd.toLong()
-                val stack = Thread({
-                    try {
-                        Mobile.startStack(tunFd)
-                    } catch (t: Throwable) {
-                        if (!isStopping.get()) {
-                            VpnStateHolder.addLog("隧道运行异常: ${t.message ?: t.javaClass.simpleName}")
-                        }
-                    } finally {
-                        if (!isStopping.get()) {
-                            VpnStateHolder.appendGoLogcat()
-                            VpnStateHolder.addLog("VPN 隧道已意外停止")
-                            cleanupNativeSession()
-                            VpnStateHolder.updateState(
-                                newState = VpnState.ERROR,
-                                clientIp = "",
-                                connectedAtMs = 0L,
-                                errorMessage = "VPN 隧道已意外停止，请查看日志",
-                            )
-                            stopForegroundCompat()
-                            stopSelf()
-                        }
-                    }
-                }, "easyclash-tun-stack")
-                stackThread = stack
-                stack.start()
             } catch (t: Throwable) {
                 VpnStateHolder.appendGoLogcat()
-                val errMsg = "连接过程异常: ${t.message ?: t.javaClass.simpleName}"
-                VpnStateHolder.addLog(errMsg)
-                cleanupNativeSession()
-                VpnStateHolder.updateState(
-                    newState = VpnState.ERROR,
-                    clientIp = "",
-                    connectedAtMs = 0L,
-                    errorMessage = errMsg,
-                )
-                stopForegroundCompat()
-                stopSelf()
+                failStart("连接过程异常: ${t.message ?: t.javaClass.simpleName}")
             }
         }, "easyclash-vpn-worker")
 
@@ -255,7 +217,334 @@ class EasyVpnService : VpnService() {
         thread.start()
     }
 
-    private fun establishTunInterface(
+    private fun startEasyConnectOnly(
+        server: String,
+        username: String,
+        password: String,
+        profileName: String,
+        dnsServers: String,
+        debugMode: Boolean,
+    ) {
+        VpnStateHolder.addLog("开始连接 EasyConnect: $server (账号: $username)")
+        val clientIp = loginEasyConnect(server, username, password, debugMode) ?: return
+
+        VpnStateHolder.addLog("认证成功，分配虚拟 IP: $clientIp")
+        val serverRoutes = Mobile.getRoutes().orEmpty().trim()
+        val serverDns = Mobile.getDNSServers().orEmpty().trim()
+        val resourceSummary = Mobile.getResourceSummary().orEmpty().trim()
+        if (resourceSummary.isNotEmpty()) {
+            VpnStateHolder.addLog(resourceSummary)
+        }
+
+        val pfd = establishSplitTunnelInterface(
+            profileName = profileName,
+            clientIp = clientIp,
+            serverRoutes = serverRoutes,
+            serverDns = serverDns,
+            customDnsServers = dnsServers,
+        ) ?: run {
+            failStart("无法创建 VPN TUN 接口，请确认已授予 VPN 权限")
+            return
+        }
+
+        tunInterface = pfd
+        updateNotification(
+            title = "EasyClash 已连接 ($profileName)",
+            content = "EasyConnect: $clientIp • $server",
+        )
+        VpnStateHolder.updateState(
+            newState = VpnState.CONNECTED,
+            clientIp = clientIp,
+            connectedAtMs = System.currentTimeMillis(),
+            errorMessage = "",
+        )
+        VpnStateHolder.addLog("VPN 隧道已启动 (MTU=$TUN_MTU)")
+        VpnStateHolder.appendGoLogcat()
+
+        val tunFd = pfd.fd.toLong()
+        launchStackThread {
+            Mobile.startStack(tunFd)
+        }
+    }
+
+    private fun startDualMode(
+        server: String,
+        username: String,
+        password: String,
+        profileName: String,
+        debugMode: Boolean,
+        clashConfig: String,
+        autoEasyConnectRules: Boolean,
+    ) {
+        VpnStateHolder.addLog("[融合模式] 第一步：登录 EasyConnect $server (账号: $username)")
+        val clientIp = loginEasyConnect(server, username, password, debugMode) ?: return
+        VpnStateHolder.addLog("EasyConnect 认证成功，虚拟 IP: $clientIp")
+
+        val serverRoutes = Mobile.getRoutes().orEmpty().trim()
+        val domainResources = Mobile.getDomainResources().orEmpty().trim()
+        val resourceSummary = Mobile.getResourceSummary().orEmpty().trim()
+        if (resourceSummary.isNotEmpty()) {
+            VpnStateHolder.addLog(resourceSummary)
+        }
+
+        val proxyErr = Mobile.startProxy(EASYCONNECT_SOCKS_ADDR).orEmpty().trim()
+        if (proxyErr.isNotEmpty()) {
+            failStart("启动 EasyConnect SOCKS5 代理失败: $proxyErr")
+            return
+        }
+        if (!waitForTcpPort("127.0.0.1", 1080, 4000L)) {
+            failStart("EasyConnect 本地 SOCKS5 (127.0.0.1:1080) 未就绪")
+            return
+        }
+        VpnStateHolder.addLog("EasyConnect SOCKS5 已就绪: $EASYCONNECT_SOCKS_ADDR")
+
+        val resolvedConfig = injectAutoEasyConnectRules(
+            clashConfig = clashConfig,
+            autoEnabled = autoEasyConnectRules,
+            serverRoutes = serverRoutes,
+            domainResources = domainResources,
+        )
+
+        startClashMode(
+            profileName = profileName,
+            clashConfig = resolvedConfig,
+            clientIp = "$clientIp / 198.18.0.1",
+            modeLabel = "融合双核",
+        )
+    }
+
+    private fun startClashMode(
+        profileName: String,
+        clashConfig: String,
+        clientIp: String,
+        modeLabel: String,
+    ) {
+        if (isStopping.get()) return
+
+        VpnStateHolder.addLog("[$modeLabel] 启动 Clash Meta (mihomo) 内核...")
+        val proc = startMihomoProcess(clashConfig) ?: return
+        mihomoProcess = proc
+
+        if (!waitForTcpPort("127.0.0.1", 7890, 6000L)) {
+            failStart("Clash Meta 内核启动超时 (127.0.0.1:7890 未监听)，请检查配置 YAML 是否合法")
+            return
+        }
+        VpnStateHolder.addLog("Clash Meta 已就绪 (SOCKS/HTTP: $MIHOMO_SOCKS_ADDR, DNS: $MIHOMO_DNS_ADDR)")
+
+        if (isStopping.get()) return
+
+        val pfd = establishClashTunInterface(profileName) ?: run {
+            failStart("无法创建 VPN TUN 接口，请确认已授予 VPN 权限")
+            return
+        }
+
+        tunInterface = pfd
+        updateNotification(
+            title = "EasyClash 已连接 ($modeLabel)",
+            content = "$profileName • $clientIp",
+        )
+        VpnStateHolder.updateState(
+            newState = VpnState.CONNECTED,
+            clientIp = clientIp,
+            connectedAtMs = System.currentTimeMillis(),
+            errorMessage = "",
+        )
+        VpnStateHolder.addLog("[$modeLabel] TUN 桥接已启动 (MTU=$TUN_MTU)")
+        VpnStateHolder.appendGoLogcat()
+
+        val tunFd = pfd.fd.toLong()
+        launchStackThread {
+            Mobile.startTun2Socks(tunFd, MIHOMO_SOCKS_ADDR, MIHOMO_DNS_ADDR)
+        }
+    }
+
+    private fun loginEasyConnect(
+        server: String,
+        username: String,
+        password: String,
+        debugMode: Boolean,
+    ): String? {
+        val clientIp = if (debugMode) {
+            VpnStateHolder.addLog("已启用调试日志模式")
+            Mobile.debugLogin(server, username, password)
+        } else {
+            Mobile.login(server, username, password)
+        }
+
+        if (isStopping.get()) {
+            try {
+                Mobile.logout()
+            } catch (_: Throwable) {
+            }
+            return null
+        }
+
+        if (clientIp.isNullOrBlank()) {
+            VpnStateHolder.appendGoLogcat()
+            failStart("EasyConnect 登录失败，请检查服务器地址/端口、账号密码或网络连接")
+            return null
+        }
+        return clientIp.trim()
+    }
+
+    private fun startMihomoProcess(clashConfig: String): Process? {
+        val binary = File(applicationInfo.nativeLibraryDir, "libmihomo.so")
+        if (!binary.exists()) {
+            failStart("未找到 Clash Meta 内核文件: ${binary.absolutePath}")
+            return null
+        }
+        if (!binary.canExecute()) {
+            binary.setExecutable(true)
+        }
+
+        val workDir = File(filesDir, "mihomo").apply { mkdirs() }
+        val configFile = File(workDir, "config.yaml")
+        configFile.writeText(clashConfig, Charsets.UTF_8)
+
+        val process = ProcessBuilder(
+            binary.absolutePath,
+            "-d",
+            workDir.absolutePath,
+            "-f",
+            configFile.absolutePath,
+        )
+            .directory(workDir)
+            .redirectErrorStream(true)
+            .start()
+
+        Thread({
+            try {
+                BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        val trimmed = line.trim()
+                        if (trimmed.isNotEmpty()) {
+                            VpnStateHolder.addLog("[mihomo] $trimmed")
+                        }
+                        line = reader.readLine()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            if (!isStopping.get()) {
+                val exitCode = try {
+                    process.exitValue()
+                } catch (_: Throwable) {
+                    -1
+                }
+                if (exitCode != 0 && VpnStateHolder.currentState() == VpnState.CONNECTED) {
+                    VpnStateHolder.addLog("[mihomo] 进程意外退出 (code=$exitCode)")
+                    stopVpn(reason = "Clash Meta 内核意外退出 (code=$exitCode)", isError = true)
+                }
+            }
+        }, "easyclash-mihomo-log").start()
+
+        return process
+    }
+
+    private fun injectAutoEasyConnectRules(
+        clashConfig: String,
+        autoEnabled: Boolean,
+        serverRoutes: String,
+        domainResources: String,
+    ): String {
+        if (!clashConfig.contains(AUTO_RULES_PLACEHOLDER)) {
+            return clashConfig
+        }
+        if (!autoEnabled) {
+            return clashConfig.replace(AUTO_RULES_PLACEHOLDER, "")
+        }
+
+        val generated = mutableListOf<String>()
+        if (domainResources.isNotBlank()) {
+            for (raw in domainResources.split(',')) {
+                var domain = raw.trim().lowercase()
+                if (domain.isEmpty()) continue
+                if (domain.startsWith("*.")) {
+                    domain = domain.substring(2)
+                } else if (domain.startsWith(".")) {
+                    domain = domain.substring(1)
+                }
+                if (domain.isNotEmpty() && !domain.contains('*')) {
+                    generated.add("  - DOMAIN-SUFFIX,$domain,EASYCONNECT")
+                }
+            }
+        }
+        if (serverRoutes.isNotBlank()) {
+            for (raw in serverRoutes.split(',')) {
+                val cidr = raw.trim()
+                if (cidr.isNotEmpty()) {
+                    val normalized = if (cidr.contains('/')) cidr else "$cidr/32"
+                    generated.add("  - IP-CIDR,$normalized,EASYCONNECT,no-resolve")
+                }
+            }
+        }
+
+        VpnStateHolder.addLog("已生成 ${generated.size} 条 EasyConnect 自动分流规则")
+        return clashConfig.replace(AUTO_RULES_PLACEHOLDER, generated.joinToString("\n"))
+    }
+
+    private fun waitForTcpPort(host: String, port: Int, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline && !isStopping.get()) {
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), 300)
+                    return true
+                }
+            } catch (_: Throwable) {
+                try {
+                    Thread.sleep(120)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+        }
+        return false
+    }
+
+    private fun launchStackThread(runner: () -> Unit) {
+        val stack = Thread({
+            try {
+                runner()
+            } catch (t: Throwable) {
+                if (!isStopping.get()) {
+                    VpnStateHolder.addLog("隧道运行异常: ${t.message ?: t.javaClass.simpleName}")
+                }
+            } finally {
+                if (!isStopping.get()) {
+                    VpnStateHolder.appendGoLogcat()
+                    VpnStateHolder.addLog("VPN 隧道已意外停止")
+                    cleanupNativeSession()
+                    VpnStateHolder.updateState(
+                        newState = VpnState.ERROR,
+                        clientIp = "",
+                        connectedAtMs = 0L,
+                        errorMessage = "VPN 隧道已意外停止，请查看日志",
+                    )
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+            }
+        }, "easyclash-tun-stack")
+        stackThread = stack
+        stack.start()
+    }
+
+    private fun failStart(message: String) {
+        VpnStateHolder.addLog(message)
+        cleanupNativeSession()
+        VpnStateHolder.updateState(
+            newState = VpnState.ERROR,
+            clientIp = "",
+            connectedAtMs = 0L,
+            errorMessage = message,
+        )
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    private fun establishSplitTunnelInterface(
         profileName: String,
         clientIp: String,
         serverRoutes: String,
@@ -300,7 +589,27 @@ class EasyVpnService : VpnService() {
         }
         VpnStateHolder.addLog("TUN DNS: ${activeDns.joinToString(", ")}")
 
-        // Prevent zju-connect's underlay sockets from routing back into the VPN TUN.
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (e: PackageManager.NameNotFoundException) {
+            VpnStateHolder.addLog("addDisallowedApplication 失败: ${e.message}")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+
+        return builder.establish()
+    }
+
+    private fun establishClashTunInterface(profileName: String): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession(profileName)
+            .setMtu(TUN_MTU)
+            .addAddress("198.18.0.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("198.18.0.2")
+
         try {
             builder.addDisallowedApplication(packageName)
         } catch (e: PackageManager.NameNotFoundException) {
@@ -367,6 +676,16 @@ class EasyVpnService : VpnService() {
 
     private fun cleanupNativeSession() {
         try {
+            mihomoProcess?.destroy()
+        } catch (_: Throwable) {
+        } finally {
+            mihomoProcess = null
+        }
+        try {
+            Mobile.stopTun2Socks()
+        } catch (_: Throwable) {
+        }
+        try {
             Mobile.logout()
         } catch (_: Throwable) {
         }
@@ -395,7 +714,7 @@ class EasyVpnService : VpnService() {
                 "EasyClash VPN 状态",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "显示 EasyConnect VPN 连接状态"
+                description = "显示 EasyClash VPN 连接状态"
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)
