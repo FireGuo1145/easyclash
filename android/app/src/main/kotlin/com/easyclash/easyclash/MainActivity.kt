@@ -14,6 +14,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
 
@@ -146,6 +147,17 @@ class MainActivity : FlutterActivity() {
     private fun startVpnService(args: Map<String, Any?>) {
         val mode = (args["mode"] as? String)?.trim()?.ifEmpty { EasyVpnService.MODE_EASYCONNECT }
             ?: EasyVpnService.MODE_EASYCONNECT
+        val clashConfig = (args["clashConfig"] as? String).orEmpty()
+        val mihomoPort = (args["mihomoPort"] as? Number)?.toInt() ?: 7890
+
+        var clashConfigPath = ""
+        if (clashConfig.isNotBlank()) {
+            val workDir = File(filesDir, "mihomo").apply { mkdirs() }
+            val pendingFile = File(workDir, "pending_config.yaml")
+            pendingFile.writeText(clashConfig, Charsets.UTF_8)
+            clashConfigPath = pendingFile.absolutePath
+        }
+
         val intent = Intent(this, EasyVpnService::class.java).apply {
             action = EasyVpnService.ACTION_START
             putExtra(EasyVpnService.EXTRA_MODE, mode)
@@ -155,7 +167,8 @@ class MainActivity : FlutterActivity() {
             putExtra(EasyVpnService.EXTRA_PROFILE_NAME, (args["profileName"] as? String)?.trim().orEmpty())
             putExtra(EasyVpnService.EXTRA_DNS_SERVERS, (args["dnsServers"] as? String)?.trim().orEmpty())
             putExtra(EasyVpnService.EXTRA_DEBUG_MODE, (args["debugMode"] as? Boolean) ?: false)
-            putExtra(EasyVpnService.EXTRA_CLASH_CONFIG, (args["clashConfig"] as? String).orEmpty())
+            putExtra(EasyVpnService.EXTRA_CLASH_CONFIG_PATH, clashConfigPath)
+            putExtra(EasyVpnService.EXTRA_MIHOMO_PORT, mihomoPort)
             putExtra(
                 EasyVpnService.EXTRA_AUTO_EASYCONNECT_RULES,
                 (args["autoEasyConnectRules"] as? Boolean) ?: true,

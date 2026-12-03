@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/clash_profile.dart';
+import '../models/clash_settings.dart';
 import '../models/config_item.dart';
 import '../models/routing_config.dart';
 import '../models/vpn_mode.dart';
@@ -11,6 +12,7 @@ import '../models/vpn_profile.dart';
 import '../models/vpn_status.dart';
 import '../services/clash_config_builder.dart';
 import '../services/clash_subscription_service.dart';
+import '../services/mihomo_api_service.dart';
 import '../services/profile_storage_service.dart';
 import '../services/vpn_platform_service.dart';
 
@@ -19,14 +21,17 @@ class VpnController extends ChangeNotifier {
     ProfileStorageService? storage,
     VpnPlatformService? platform,
     ClashSubscriptionService? subscriptionService,
+    MihomoApiService? mihomoApi,
   })  : _storage = storage ?? ProfileStorageService(),
         _platform = platform ?? VpnPlatformService(),
         _subscriptionService =
-            subscriptionService ?? ClashSubscriptionService();
+            subscriptionService ?? ClashSubscriptionService(),
+        _mihomoApi = mihomoApi ?? MihomoApiService();
 
   final ProfileStorageService _storage;
   final VpnPlatformService _platform;
   final ClashSubscriptionService _subscriptionService;
+  final MihomoApiService _mihomoApi;
 
   List<VpnProfile> _profiles = <VpnProfile>[];
   String? _activeProfileId;
@@ -36,7 +41,13 @@ class VpnController extends ChangeNotifier {
   List<String> _stackOrder = <String>[];
   Set<String> _enabledKeys = <String>{};
   RoutingConfig _routingConfig = const RoutingConfig();
+  ClashSettings _clashSettings = const ClashSettings();
   final Set<String> _updatingClashIds = <String>{};
+
+  List<ProxyGroupInfo> _proxyGroups = const <ProxyGroupInfo>[];
+  bool _loadingProxies = false;
+  final Set<String> _testingGroups = <String>{};
+  String? _proxyError;
 
   VpnStatus _status = const VpnStatus();
   String? _transientError;
@@ -52,12 +63,17 @@ class VpnController extends ChangeNotifier {
       List<ClashProfile>.unmodifiable(_clashProfiles);
   String? get activeClashProfileId => _activeClashProfileId;
   RoutingConfig get routingConfig => _routingConfig;
+  ClashSettings get clashSettings => _clashSettings;
+  List<ProxyGroupInfo> get proxyGroups => _proxyGroups;
+  bool get loadingProxies => _loadingProxies;
+  String? get proxyError => _proxyError;
   VpnStatus get status => _status;
   String? get transientError => _transientError;
   bool get initialized => _initialized;
   Duration get connectedDuration => _connectedDuration;
 
   bool isUpdatingClash(String id) => _updatingClashIds.contains(id);
+  bool isTestingGroup(String groupName) => _testingGroups.contains(groupName);
 
   List<ConfigEntry> get orderedConfigs {
     final ecMap = <String, VpnProfile>{
@@ -137,8 +153,6 @@ class VpnController extends ChangeNotifier {
     return VpnMode.easyconnect;
   }
 
-  /// True when an enabled EasyConnect entry is placed above the enabled Clash
-  /// entry in the ordered pipeline.
   bool get derivedEasyConnectFirst {
     final ecIdx =
         enabledPipeline.indexWhere((e) => e.type == ConfigType.easyconnect);
@@ -175,6 +189,7 @@ class VpnController extends ChangeNotifier {
     _stackOrder = List<String>.from(loaded.stackOrder);
     _enabledKeys = Set<String>.from(loaded.enabledKeys);
     _routingConfig = loaded.routingConfig;
+    _clashSettings = loaded.clashSettings;
 
     _statusSub = _platform.statusStream.listen(
       _onStatusUpdated,
@@ -193,6 +208,7 @@ class VpnController extends ChangeNotifier {
   }
 
   void _onStatusUpdated(VpnStatus next) {
+    final previousState = _status.state;
     _status = next;
     if (next.state == VpnConnectionState.connected && next.connectedAtMs > 0) {
       _updateDuration();
@@ -200,10 +216,19 @@ class VpnController extends ChangeNotifier {
         _updateDuration();
         notifyListeners();
       });
+      if (previousState != VpnConnectionState.connected &&
+          derivedMode.needsClash) {
+        refreshProxyGroups();
+      }
     } else {
       _durationTimer?.cancel();
       _durationTimer = null;
       _connectedDuration = Duration.zero;
+      if (next.state == VpnConnectionState.disconnected ||
+          next.state == VpnConnectionState.error) {
+        _proxyGroups = const <ProxyGroupInfo>[];
+        _proxyError = null;
+      }
     }
     notifyListeners();
   }
@@ -219,8 +244,6 @@ class VpnController extends ChangeNotifier {
         diffMs > 0 ? Duration(milliseconds: diffMs) : Duration.zero;
   }
 
-  /// Toggles whether [key] is enabled in the pipeline. Returns `true` if
-  /// another configuration of the same [ConfigType] was automatically disabled.
   Future<bool> toggleConfigEnabled(String key, bool enabled) async {
     final entries = orderedConfigs;
     final target = entries.where((e) => e.key == key).firstOrNull;
@@ -389,6 +412,94 @@ class VpnController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> updateClashSettings(ClashSettings settings) async {
+    final modeChanged = settings.runMode != _clashSettings.runMode;
+    _clashSettings = settings;
+    await _storage.saveClashSettings(settings);
+    notifyListeners();
+
+    if (modeChanged &&
+        _status.state == VpnConnectionState.connected &&
+        derivedMode.needsClash) {
+      try {
+        await _mihomoApi.patchMode(settings.runMode);
+        await refreshProxyGroups();
+      } catch (e) {
+        _proxyError = '切换模式失败: $e';
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> refreshProxyGroups() async {
+    if (_status.state != VpnConnectionState.connected ||
+        !derivedMode.needsClash) {
+      return;
+    }
+    _loadingProxies = true;
+    _proxyError = null;
+    notifyListeners();
+    try {
+      _proxyGroups = await _mihomoApi.fetchProxyGroups();
+    } catch (e) {
+      _proxyError = '无法连接 Clash 控制台 (127.0.0.1:9090): $e';
+    } finally {
+      _loadingProxies = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> selectProxy(String groupName, String proxyName) async {
+    try {
+      await _mihomoApi.selectProxy(groupName, proxyName);
+      _proxyGroups = _proxyGroups
+          .map((g) => g.name == groupName
+              ? ProxyGroupInfo(
+                  name: g.name,
+                  type: g.type,
+                  now: proxyName,
+                  nodes: g.nodes,
+                )
+              : g)
+          .toList(growable: false);
+      notifyListeners();
+    } catch (e) {
+      _proxyError = '$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> testGroupDelay(String groupName) async {
+    if (_testingGroups.contains(groupName)) return;
+    _testingGroups.add(groupName);
+    notifyListeners();
+    try {
+      final delays = await _mihomoApi.testGroupDelay(groupName);
+      _proxyGroups = _proxyGroups.map((g) {
+        if (g.name != groupName) return g;
+        final updatedNodes = g.nodes.map((node) {
+          final delay = delays[node.name];
+          return ProxyNodeInfo(
+            name: node.name,
+            type: node.type,
+            delayMs: delay ?? node.delayMs,
+          );
+        }).toList(growable: false);
+        return ProxyGroupInfo(
+          name: g.name,
+          type: g.type,
+          now: g.now,
+          nodes: updatedNodes,
+        );
+      }).toList(growable: false);
+    } catch (e) {
+      _proxyError = '测速失败: $e';
+    } finally {
+      _testingGroups.remove(groupName);
+      notifyListeners();
+    }
+  }
+
   Future<void> toggleConnection() async {
     if (_status.state == VpnConnectionState.connected ||
         _status.state == VpnConnectionState.connecting) {
@@ -430,6 +541,7 @@ class VpnController extends ChangeNotifier {
         rawYaml: clashProfile.rawYaml,
         mode: mode,
         routing: effectiveRouting,
+        settings: _clashSettings,
       );
     }
 
@@ -444,6 +556,7 @@ class VpnController extends ChangeNotifier {
         clashConfig: mergedClashYaml,
         profileName: displayName,
         autoEasyConnectRules: _routingConfig.autoEasyConnectRules,
+        mihomoPort: _clashSettings.mixedPort,
       );
     } on PlatformException catch (e) {
       _transientError = e.message ?? '无法启动 VPN 连接';

@@ -1,3 +1,4 @@
+import 'package:easyclash/models/clash_settings.dart';
 import 'package:easyclash/models/routing_config.dart';
 import 'package:easyclash/models/vpn_mode.dart';
 import 'package:easyclash/services/clash_config_builder.dart';
@@ -7,8 +8,8 @@ void main() {
   const sampleYaml = '''
 port: 7890
 allow-lan: true
-dns:
-  enable: false
+mode: global
+ipv6: true
 proxies:
   - { name: ProxyA, type: ss, server: 1.2.3.4, port: 443, cipher: aes-128-gcm, password: pass }
 proxy-groups:
@@ -23,7 +24,7 @@ rules:
 ''';
 
   group('ClashConfigBuilder', () {
-    test('dual mode injects EASYCONNECT proxy and secondary rules before first DIRECT', () {
+    test('dual mode injects EASYCONNECT proxy, Clash settings, and secondary rules before first DIRECT', () {
       final result = ClashConfigBuilder.buildRuntimeConfig(
         rawYaml: sampleYaml,
         mode: VpnMode.dual,
@@ -32,9 +33,21 @@ rules:
           easyConnectFirst: false,
           customRules: <String>['DOMAIN-SUFFIX,cqupt.edu.cn,EASYCONNECT'],
         ),
+        settings: const ClashSettings(
+          runMode: ClashRunMode.rule,
+          mixedPort: 7891,
+          allowLan: true,
+          ipv6: false,
+          logLevel: 'debug',
+        ),
       );
 
-      expect(result, contains('mixed-port: 7890'));
+      expect(result, contains('mixed-port: 7891'));
+      expect(result, contains('allow-lan: true'));
+      expect(result, contains('mode: rule'));
+      expect(result, contains('ipv6: false'));
+      expect(result, contains('log-level: debug'));
+      expect(result, contains('geo-auto-update: false'));
       expect(result, contains('listen: 127.0.0.1:1053'));
       expect(
         result,
@@ -71,13 +84,15 @@ rules:
       expect(result, isNot(contains(ClashConfigBuilder.autoRulesPlaceholder)));
     });
 
-    test('clash-only mode does not inject EASYCONNECT outbound', () {
+    test('clash-only mode respects global/direct runMode without EASYCONNECT outbound', () {
       final result = ClashConfigBuilder.buildRuntimeConfig(
         rawYaml: sampleYaml,
         mode: VpnMode.clash,
         routing: const RoutingConfig(),
+        settings: const ClashSettings(runMode: ClashRunMode.global),
       );
 
+      expect(result, contains('mode: global'));
       expect(result, isNot(contains('EASYCONNECT')));
       expect(result, isNot(contains(ClashConfigBuilder.autoRulesPlaceholder)));
     });

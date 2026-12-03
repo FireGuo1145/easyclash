@@ -9,6 +9,7 @@ import '../models/vpn_profile.dart';
 import '../models/vpn_status.dart';
 import 'clash_profile_editor_page.dart';
 import 'profile_editor_page.dart';
+import 'proxies_page.dart';
 import 'routing_rules_page.dart';
 
 class HomePage extends StatefulWidget {
@@ -160,13 +161,22 @@ class _HomePageState extends State<HomePage> {
             title: const Text('EasyClash'),
             centerTitle: false,
             actions: <Widget>[
-              if (_currentTab == 1)
+              if (_currentTab == 1 &&
+                  widget.controller.status.state ==
+                      VpnConnectionState.connected &&
+                  widget.controller.derivedMode.needsClash)
+                IconButton(
+                  tooltip: '刷新代理组',
+                  onPressed: widget.controller.refreshProxyGroups,
+                  icon: const Icon(Icons.refresh),
+                ),
+              if (_currentTab == 2)
                 IconButton(
                   tooltip: '自定义分流规则',
                   onPressed: _openRoutingRules,
                   icon: const Icon(Icons.alt_route),
                 ),
-              if (_currentTab == 2) ...<Widget>[
+              if (_currentTab == 3) ...<Widget>[
                 IconButton(
                   tooltip: '刷新 Go 日志',
                   onPressed: widget.controller.refreshGoLogs,
@@ -203,10 +213,11 @@ class _HomePageState extends State<HomePage> {
               _ConnectionTab(
                 controller: widget.controller,
                 onAddConfig: _showAddConfigTypeSheet,
-                onSwitchToProfiles: () => setState(() => _currentTab = 1),
-                onSwitchToLogs: () => setState(() => _currentTab = 2),
+                onSwitchToProfiles: () => setState(() => _currentTab = 2),
+                onSwitchToLogs: () => setState(() => _currentTab = 3),
                 onOpenRoutingRules: _openRoutingRules,
               ),
+              ProxiesPage(controller: widget.controller),
               _ProfilesTab(
                 controller: widget.controller,
                 onToggleEntry: _toggleEntry,
@@ -227,7 +238,7 @@ class _HomePageState extends State<HomePage> {
               _LogsTab(controller: widget.controller),
             ],
           ),
-          floatingActionButton: _currentTab == 1
+          floatingActionButton: _currentTab == 2
               ? FloatingActionButton.extended(
                   onPressed: _showAddConfigTypeSheet,
                   icon: const Icon(Icons.add),
@@ -238,7 +249,9 @@ class _HomePageState extends State<HomePage> {
             selectedIndex: _currentTab,
             onDestinationSelected: (index) {
               setState(() => _currentTab = index);
-              if (index == 2) {
+              if (index == 1) {
+                widget.controller.refreshProxyGroups();
+              } else if (index == 3) {
                 widget.controller.refreshGoLogs();
               }
             },
@@ -247,6 +260,11 @@ class _HomePageState extends State<HomePage> {
                 icon: Icon(Icons.vpn_lock_outlined),
                 selectedIcon: Icon(Icons.vpn_lock),
                 label: '连接',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.public_outlined),
+                selectedIcon: Icon(Icons.public),
+                label: '代理',
               ),
               NavigationDestination(
                 icon: Icon(Icons.tune_outlined),

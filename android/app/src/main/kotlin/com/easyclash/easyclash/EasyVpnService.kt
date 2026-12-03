@@ -9,12 +9,15 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Patterns
 import androidx.core.app.NotificationCompat
 import mobile.Mobile
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -34,6 +37,8 @@ class EasyVpnService : VpnService() {
         const val EXTRA_DNS_SERVERS = "dnsServers"
         const val EXTRA_DEBUG_MODE = "debugMode"
         const val EXTRA_CLASH_CONFIG = "clashConfig"
+        const val EXTRA_CLASH_CONFIG_PATH = "clashConfigPath"
+        const val EXTRA_MIHOMO_PORT = "mihomoPort"
         const val EXTRA_AUTO_EASYCONNECT_RULES = "autoEasyConnectRules"
 
         const val MODE_EASYCONNECT = "easyconnect"
@@ -45,10 +50,11 @@ class EasyVpnService : VpnService() {
         private const val CHANNEL_ID = "easyclash_vpn_channel"
         private const val NOTIFICATION_ID = 1001
         private const val TUN_MTU = 1400
-        private const val MIHOMO_SOCKS_ADDR = "127.0.0.1:7890"
         private const val MIHOMO_DNS_ADDR = "127.0.0.1:1053"
         private const val EASYCONNECT_SOCKS_ADDR = "127.0.0.1:1080"
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
@@ -61,6 +67,9 @@ class EasyVpnService : VpnService() {
 
     @Volatile
     private var mihomoProcess: Process? = null
+
+    @Volatile
+    private var lastMihomoErrorLine: String = ""
 
     private val isStopping = AtomicBoolean(false)
 
@@ -85,8 +94,21 @@ class EasyVpnService : VpnService() {
                 val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME)?.trim().orEmpty()
                 val dnsServers = intent.getStringExtra(EXTRA_DNS_SERVERS)?.trim().orEmpty()
                 val debugMode = intent.getBooleanExtra(EXTRA_DEBUG_MODE, false)
-                val clashConfig = intent.getStringExtra(EXTRA_CLASH_CONFIG).orEmpty()
+                val clashConfigPath = intent.getStringExtra(EXTRA_CLASH_CONFIG_PATH).orEmpty()
+                val inlineClashConfig = intent.getStringExtra(EXTRA_CLASH_CONFIG).orEmpty()
+                val mihomoPort = intent.getIntExtra(EXTRA_MIHOMO_PORT, 7890).coerceIn(1024, 65535)
                 val autoEasyConnectRules = intent.getBooleanExtra(EXTRA_AUTO_EASYCONNECT_RULES, true)
+
+                val clashConfig = when {
+                    clashConfigPath.isNotEmpty() -> {
+                        try {
+                            File(clashConfigPath).readText(Charsets.UTF_8)
+                        } catch (_: Throwable) {
+                            inlineClashConfig
+                        }
+                    }
+                    else -> inlineClashConfig
+                }
 
                 val needsEasyConnect = mode == MODE_EASYCONNECT || mode == MODE_DUAL
                 val needsClash = mode == MODE_CLASH || mode == MODE_DUAL
@@ -124,6 +146,7 @@ class EasyVpnService : VpnService() {
                     dnsServers = dnsServers,
                     debugMode = debugMode,
                     clashConfig = clashConfig,
+                    mihomoPort = mihomoPort,
                     autoEasyConnectRules = autoEasyConnectRules,
                 )
                 return START_NOT_STICKY
@@ -156,10 +179,12 @@ class EasyVpnService : VpnService() {
         dnsServers: String,
         debugMode: Boolean,
         clashConfig: String,
+        mihomoPort: Int,
         autoEasyConnectRules: Boolean,
     ) {
         cleanupNativeSession()
         isStopping.set(false)
+        lastMihomoErrorLine = ""
 
         val displayServer = when (mode) {
             MODE_CLASH -> "Clash Meta"
@@ -191,6 +216,7 @@ class EasyVpnService : VpnService() {
                     MODE_CLASH -> startClashMode(
                         profileName = profileName,
                         clashConfig = clashConfig,
+                        mihomoPort = mihomoPort,
                         clientIp = "198.18.0.1",
                         modeLabel = "Clash Meta",
                     )
@@ -202,6 +228,7 @@ class EasyVpnService : VpnService() {
                         profileName = profileName,
                         debugMode = debugMode,
                         clashConfig = clashConfig,
+                        mihomoPort = mihomoPort,
                         autoEasyConnectRules = autoEasyConnectRules,
                     )
 
@@ -274,6 +301,7 @@ class EasyVpnService : VpnService() {
         profileName: String,
         debugMode: Boolean,
         clashConfig: String,
+        mihomoPort: Int,
         autoEasyConnectRules: Boolean,
     ) {
         VpnStateHolder.addLog("[融合模式] 第一步：登录 EasyConnect $server (账号: $username)")
@@ -292,7 +320,7 @@ class EasyVpnService : VpnService() {
             failStart("启动 EasyConnect SOCKS5 代理失败: $proxyErr")
             return
         }
-        if (!waitForTcpPort("127.0.0.1", 1080, 4000L)) {
+        if (!waitForTcpPort("127.0.0.1", 1080, 4000L, null)) {
             failStart("EasyConnect 本地 SOCKS5 (127.0.0.1:1080) 未就绪")
             return
         }
@@ -308,6 +336,7 @@ class EasyVpnService : VpnService() {
         startClashMode(
             profileName = profileName,
             clashConfig = resolvedConfig,
+            mihomoPort = mihomoPort,
             clientIp = "$clientIp / 198.18.0.1",
             modeLabel = "融合双核",
         )
@@ -316,20 +345,24 @@ class EasyVpnService : VpnService() {
     private fun startClashMode(
         profileName: String,
         clashConfig: String,
+        mihomoPort: Int,
         clientIp: String,
         modeLabel: String,
     ) {
         if (isStopping.get()) return
 
-        VpnStateHolder.addLog("[$modeLabel] 启动 Clash Meta (mihomo) 内核...")
+        VpnStateHolder.addLog("[$modeLabel] 准备 GeoIP/GeoSite 数据库并启动 Clash Meta (mihomo)...")
         val proc = startMihomoProcess(clashConfig) ?: return
         mihomoProcess = proc
 
-        if (!waitForTcpPort("127.0.0.1", 7890, 6000L)) {
-            failStart("Clash Meta 内核启动超时 (127.0.0.1:7890 未监听)，请检查配置 YAML 是否合法")
+        if (!waitForTcpPort("127.0.0.1", mihomoPort, 15000L, proc)) {
+            val detail = lastMihomoErrorLine.ifBlank {
+                if (!proc.isAlive) "内核已退出 (code=${proc.exitValue()})" else "127.0.0.1:$mihomoPort 未监听"
+            }
+            failStart("Clash Meta 启动失败: $detail")
             return
         }
-        VpnStateHolder.addLog("Clash Meta 已就绪 (SOCKS/HTTP: $MIHOMO_SOCKS_ADDR, DNS: $MIHOMO_DNS_ADDR)")
+        VpnStateHolder.addLog("Clash Meta 已就绪 (mixed-port: 127.0.0.1:$mihomoPort, DNS: $MIHOMO_DNS_ADDR)")
 
         if (isStopping.get()) return
 
@@ -353,8 +386,9 @@ class EasyVpnService : VpnService() {
         VpnStateHolder.appendGoLogcat()
 
         val tunFd = pfd.fd.toLong()
+        val socksAddr = "127.0.0.1:$mihomoPort"
         launchStackThread {
-            Mobile.startTun2Socks(tunFd, MIHOMO_SOCKS_ADDR, MIHOMO_DNS_ADDR)
+            Mobile.startTun2Socks(tunFd, socksAddr, MIHOMO_DNS_ADDR)
         }
     }
 
@@ -387,6 +421,34 @@ class EasyVpnService : VpnService() {
         return clientIp.trim()
     }
 
+    private fun ensureGeoAssets(workDir: File) {
+        val assetNames = listOf("geoip.metadb", "geosite.dat")
+        for (name in assetNames) {
+            val dest = File(workDir, name)
+            if (dest.exists() && dest.length() > 1024L) continue
+            val tmp = File(workDir, "$name.tmp")
+            try {
+                assets.open("mihomo/$name").use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        input.copyTo(output)
+                        output.flush()
+                    }
+                }
+                if (dest.exists()) {
+                    dest.delete()
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+                VpnStateHolder.addLog("已初始化内置数据库: $name (${dest.length()} bytes)")
+            } catch (t: Throwable) {
+                tmp.delete()
+                VpnStateHolder.addLog("复制数据库 $name 失败: ${t.message}")
+            }
+        }
+    }
+
     private fun startMihomoProcess(clashConfig: String): Process? {
         val binary = File(applicationInfo.nativeLibraryDir, "libmihomo.so")
         if (!binary.exists()) {
@@ -394,10 +456,15 @@ class EasyVpnService : VpnService() {
             return null
         }
         if (!binary.canExecute()) {
-            binary.setExecutable(true)
+            try {
+                binary.setExecutable(true)
+            } catch (_: Throwable) {
+            }
         }
 
         val workDir = File(filesDir, "mihomo").apply { mkdirs() }
+        ensureGeoAssets(workDir)
+
         val configFile = File(workDir, "config.yaml")
         configFile.writeText(clashConfig, Charsets.UTF_8)
 
@@ -419,6 +486,11 @@ class EasyVpnService : VpnService() {
                     while (line != null) {
                         val trimmed = line.trim()
                         if (trimmed.isNotEmpty()) {
+                            if (trimmed.contains("error", ignoreCase = true) ||
+                                trimmed.contains("fatal", ignoreCase = true)
+                            ) {
+                                lastMihomoErrorLine = trimmed
+                            }
                             VpnStateHolder.addLog("[mihomo] $trimmed")
                         }
                         line = reader.readLine()
@@ -484,9 +556,21 @@ class EasyVpnService : VpnService() {
         return clashConfig.replace(AUTO_RULES_PLACEHOLDER, generated.joinToString("\n"))
     }
 
-    private fun waitForTcpPort(host: String, port: Int, timeoutMs: Long): Boolean {
+    private fun waitForTcpPort(
+        host: String,
+        port: Int,
+        timeoutMs: Long,
+        watchedProcess: Process?,
+    ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline && !isStopping.get()) {
+            if (watchedProcess != null && !watchedProcess.isAlive) {
+                try {
+                    Thread.sleep(150)
+                } catch (_: InterruptedException) {
+                }
+                return false
+            }
             try {
                 Socket().use { socket ->
                     socket.connect(InetSocketAddress(host, port), 300)
@@ -494,7 +578,7 @@ class EasyVpnService : VpnService() {
                 }
             } catch (_: Throwable) {
                 try {
-                    Thread.sleep(120)
+                    Thread.sleep(150)
                 } catch (_: InterruptedException) {
                     return false
                 }
@@ -522,8 +606,7 @@ class EasyVpnService : VpnService() {
                         connectedAtMs = 0L,
                         errorMessage = "VPN 隧道已意外停止，请查看日志",
                     )
-                    stopForegroundCompat()
-                    stopSelf()
+                    stopServiceSafely()
                 }
             }
         }, "easyclash-tun-stack")
@@ -540,8 +623,7 @@ class EasyVpnService : VpnService() {
             connectedAtMs = 0L,
             errorMessage = message,
         )
-        stopForegroundCompat()
-        stopSelf()
+        stopServiceSafely()
     }
 
     private fun establishSplitTunnelInterface(
@@ -669,8 +751,7 @@ class EasyVpnService : VpnService() {
                 errorMessage = if (isError) reason else "",
             )
             VpnStateHolder.addLog("VPN 已断开")
-            stopForegroundCompat()
-            stopSelf()
+            stopServiceSafely()
         }, "easyclash-vpn-stop").start()
     }
 
@@ -704,6 +785,19 @@ class EasyVpnService : VpnService() {
         }
         stackThread = null
         workerThread = null
+    }
+
+    private fun stopServiceSafely() {
+        mainHandler.post {
+            try {
+                stopForegroundCompat()
+            } catch (_: Throwable) {
+            }
+            try {
+                stopSelf()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun ensureNotificationChannel() {

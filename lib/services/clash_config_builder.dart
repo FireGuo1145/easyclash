@@ -1,3 +1,4 @@
+import '../models/clash_settings.dart';
 import '../models/routing_config.dart';
 import '../models/vpn_mode.dart';
 
@@ -5,13 +6,14 @@ class ClashConfigBuilder {
   static const String autoRulesPlaceholder = '#__AUTO_EASYCONNECT_RULES__';
   static const String easyConnectProxyName = 'EASYCONNECT';
 
-  /// Merges the user's Clash YAML with EasyClash runtime ports/DNS and, when
-  /// [mode] is [VpnMode.dual], injects the `EASYCONNECT` SOCKS5 outbound and
-  /// secondary routing rules.
+  /// Merges the user's Clash YAML with EasyClash runtime ports/DNS/settings and,
+  /// when [mode] is [VpnMode.dual], injects the `EASYCONNECT` SOCKS5 outbound
+  /// and secondary routing rules.
   static String buildRuntimeConfig({
     required String rawYaml,
     required VpnMode mode,
     required RoutingConfig routing,
+    ClashSettings settings = const ClashSettings(),
   }) {
     final normalizedLines = rawYaml
         .replaceAll('\r\n', '\n')
@@ -26,20 +28,32 @@ class ClashConfigBuilder {
       'tproxy-port',
       'allow-lan',
       'bind-address',
+      'mode',
+      'ipv6',
+      'log-level',
       'external-controller',
+      'secret',
+      'external-ui',
+      'geo-auto-update',
+      'geodata-mode',
       'tun',
       'dns',
     });
 
     final runtimeHeader = <String>[
-      'mixed-port: 7890',
-      'allow-lan: false',
-      'bind-address: 127.0.0.1',
+      'mixed-port: ${settings.mixedPort}',
+      'allow-lan: ${settings.allowLan}',
+      'bind-address: ${settings.allowLan ? '*' : '127.0.0.1'}',
+      'mode: ${settings.runMode.wireValue}',
+      'ipv6: ${settings.ipv6}',
+      'log-level: ${settings.logLevel}',
+      'geo-auto-update: false',
+      'geodata-mode: false',
       'external-controller: 127.0.0.1:9090',
       'dns:',
       '  enable: true',
       '  listen: 127.0.0.1:1053',
-      '  ipv6: false',
+      '  ipv6: ${settings.ipv6}',
       '  enhanced-mode: fake-ip',
       '  fake-ip-range: 198.18.0.1/16',
       '  nameserver:',
@@ -139,7 +153,8 @@ class ClashConfigBuilder {
     for (final rawRule in routing.customRules) {
       final trimmed = rawRule.trim();
       if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
-      final normalized = trimmed.startsWith('- ') ? trimmed.substring(2).trim() : trimmed;
+      final normalized =
+          trimmed.startsWith('- ') ? trimmed.substring(2).trim() : trimmed;
       if (normalized.isNotEmpty) {
         injected.add('  - $normalized');
       }
@@ -200,7 +215,6 @@ class ClashConfigBuilder {
   }
 
   static bool _targetsDirectOrMatch(String ruleBody) {
-    // Strip trailing no-resolve if present and check target policy.
     final parts = ruleBody.split(',').map((p) => p.trim()).toList();
     if (parts.isEmpty) return false;
     if (parts.first.toUpperCase() == 'MATCH') {

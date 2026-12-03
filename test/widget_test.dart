@@ -38,7 +38,7 @@ void main() {
         .setMockMethodCallHandler(eventChannel, null);
   });
 
-  testWidgets('renders pipeline UI, type chooser sheet, and tabs',
+  testWidgets('renders pipeline UI, proxy tab, type chooser sheet, and logs',
       (tester) async {
     final controller = VpnController();
     await controller.initialize();
@@ -49,6 +49,13 @@ void main() {
     expect(find.text('EasyClash'), findsOneWidget);
     expect(find.text('当前分流链路（从上到下）'), findsOneWidget);
     expect(find.text('尚未启用任何配置'), findsOneWidget);
+
+    await tester.tap(find.text('代理'));
+    await tester.pumpAndSettle();
+    expect(find.text('Clash 运行模式'), findsOneWidget);
+    expect(find.text('规则'), findsOneWidget);
+    expect(find.text('全局'), findsOneWidget);
+    expect(find.text('直连'), findsOneWidget);
 
     await tester.tap(find.text('配置'));
     await tester.pumpAndSettle();

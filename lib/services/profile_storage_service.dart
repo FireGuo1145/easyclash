@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/clash_profile.dart';
+import '../models/clash_settings.dart';
 import '../models/config_item.dart';
 import '../models/routing_config.dart';
 import '../models/vpn_mode.dart';
@@ -16,6 +17,7 @@ class LoadedAppSettings {
     required this.clashProfiles,
     required this.activeClashProfileId,
     required this.routingConfig,
+    required this.clashSettings,
     required this.stackOrder,
     required this.enabledKeys,
   });
@@ -26,6 +28,7 @@ class LoadedAppSettings {
   final List<ClashProfile> clashProfiles;
   final String? activeClashProfileId;
   final RoutingConfig routingConfig;
+  final ClashSettings clashSettings;
   final List<String> stackOrder;
   final Set<String> enabledKeys;
 }
@@ -39,6 +42,7 @@ class ProfileStorageService {
   static const String _activeClashProfileIdKey =
       'easyclash_active_clash_profile_id_v1';
   static const String _routingConfigKey = 'easyclash_routing_config_v1';
+  static const String _clashSettingsKey = 'easyclash_clash_settings_v1';
   static const String _stackOrderKey = 'easyclash_stack_order_v1';
   static const String _enabledKeysKey = 'easyclash_enabled_keys_v1';
 
@@ -67,6 +71,18 @@ class ProfileStorageService {
         final decoded = jsonDecode(rawRouting);
         if (decoded is Map) {
           routing = RoutingConfig.fromJson(Map<String, dynamic>.from(decoded));
+        }
+      } catch (_) {}
+    }
+
+    var clashSettings = const ClashSettings();
+    final rawClashSettings = prefs.getString(_clashSettingsKey);
+    if (rawClashSettings != null && rawClashSettings.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawClashSettings);
+        if (decoded is Map) {
+          clashSettings =
+              ClashSettings.fromJson(Map<String, dynamic>.from(decoded));
         }
       } catch (_) {}
     }
@@ -124,6 +140,7 @@ class ProfileStorageService {
       clashProfiles: clashProfiles,
       activeClashProfileId: activeClashId,
       routingConfig: routing,
+      clashSettings: clashSettings,
       stackOrder: stackOrder,
       enabledKeys: enabledKeys,
     );
@@ -174,6 +191,11 @@ class ProfileStorageService {
   Future<void> saveRoutingConfig(RoutingConfig config) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_routingConfigKey, jsonEncode(config.toJson()));
+  }
+
+  Future<void> saveClashSettings(ClashSettings settings) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_clashSettingsKey, jsonEncode(settings.toJson()));
   }
 
   List<T> _decodeList<T>(

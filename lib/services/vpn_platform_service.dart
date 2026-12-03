@@ -32,6 +32,7 @@ class VpnPlatformService {
     String clashConfig = '',
     String profileName = '',
     bool autoEasyConnectRules = true,
+    int mihomoPort = 7890,
   }) async {
     await _methodChannel.invokeMethod<bool>('connect', <String, dynamic>{
       'mode': mode.wireValue,
@@ -44,6 +45,7 @@ class VpnPlatformService {
       'dnsServers': easyConnectProfile?.dnsServers.trim() ?? '',
       'debugMode': easyConnectProfile?.debugMode ?? false,
       'clashConfig': clashConfig,
+      'mihomoPort': mihomoPort,
       'autoEasyConnectRules': autoEasyConnectRules,
     });
   }
